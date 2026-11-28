@@ -19,7 +19,8 @@ Response times are set by the Docker API and do not change.
 | 5. Docker Scout | `scout_quickview`, `scout_cves`, `scout_full_scan`, `scout_recommendations`, `scout_sbom`, `scout_compare` | Ported. The static `docker-scout` (same pinned 1.30.0 digest as the Python image) and CA roots ship in the `FROM scratch` image (276 MB, almost all Scout). Hub credentials are read only from the tmpfs files and passed only to the subprocess; one scan at a time; optional per-job cache; merged stdout/stderr; timeout. Unit tests cover argument building, credential handling, output merging, errors and timeout; live parity runs real SBOM indexing on both servers. `scout_full_scan` queues a host job and is never run by the parity script |
 | 6a. Tool-usage statistics | `tool_usage` | Ported. `usage.rs` keeps tool_usage.py's SQLite schema, buckets, codes, 30-day retention and report; `call_tool` times every call (rmcp has no middleware). Parity: identical reports after the same call sequence, and a Rust server reads the database Python wrote. Undecodable arguments count as VALIDATION, as pydantic errors do |
 | 6b. HTTP, schemas, server info | streamable HTTP transport, input/output schemas, `additionalProperties`, server name | Ported. `schemas.rs` turns the schemars output into the pydantic form (no `$schema`/`$defs`/`format`, nullable `anyOf`, `additionalProperties: false`) and adds the same output schemas per return type; unknown arguments are rejected before the tool runs. HTTP uses the same env variables as server.py on `/mcp`; `http_check.py` compares both servers over HTTP. SIGTERM flushes the usage buffer (PID 1 ignores it without a handler) |
-| 6c. Hardening tests and switch | port the hardening test suite to the Rust server, run both servers side by side on one stdio client, then decide on the switch | Planned |
+| 6c. Hardening tests | Rust equivalents for every hardening test that checks server behaviour (table below) | Ported. 41 unit tests; parity unchanged (94/94 calls, 32/32 definitions) |
+| 6d. Switch | Run the Rust image on one stdio client side by side with the Python image, then decide on the switch | Needs the owner: it changes a client configuration |
 
 Scout stays inside the server image: it is a static binary, so the image becomes roughly
 210 MB instead of 609 MB without a new service, without letting the socket proxy create
@@ -46,6 +47,25 @@ annotations, required arguments, defaults and enum values (32/32 equal at batch 
 Host state can change between the two calls of a pair (another chat starts a container,
 disk use moves): live measurements are listed in `VOLATILE`, Docker's human status text is
 ignored, and a mismatching pair is retried once and only reported if it persists.
+
+## Hardening test coverage
+
+The Python hardening tests (`tests/test_*_hardening.py`) fall into two groups. Runner, installer,
+compose, gateway, proxy and PowerShell tests do not involve the server language and stay as they are.
+The ones that check server behaviour have a Rust counterpart:
+
+| Python test file | What it protects | Rust counterpart |
+|---|---|---|
+| `test_container_inspect_hardening` | no environment, command or labels in the output; empty user kept | `inspect_exposes_the_user_but_never_environment_command_or_labels` |
+| `test_deployment_audit_hardening` | manifest identity, one inventory per audit, failed inspection keeps the list fallback and hides error text, drift, provenance only from complete labels, only verified Rust mode retains stopped legacy services | `matches_python_golden_output`, `failed_inspection_keeps_the_list_fallback_and_hides_error_details`, `revision_is_recorded_only_from_complete_labels`, `only_verified_rust_mode_retains_stopped_legacy_services`, `manifest_identity_prevents_false_drift_and_unused_hints` |
+| `test_dockerlocal_scout_hardening` (server part) | credentials only from files, scans serialized, size limit, ephemeral cache | `hub_credentials_come_only_from_files`, `scans_are_serialized_around_the_shared_cache`, `large_images_are_refused_with_the_full_scan_hint`, `ephemeral_cache_is_private_and_removed_after_the_run` |
+| `test_host_disk_hardening` (server part) | no inputs, only whitelisted metrics | schema equality in `compare.py`; `compact_keeps_whitelist_error_and_timeout_id` |
+| `test_host_maintenance_hardening` (server part) | alias only, fixed operations, no path or arguments in the payload, timeout keeps only the job id | `aliases_reject_path_like_or_spaced_input`, `task_operation_rejects_arbitrary_values_and_repo_args_are_strict`, `job_files_round_trip_and_truncate` (exact payload keys), `compact_keeps_whitelist_error_and_timeout_id` |
+| `test_dev_maintenance_status_hardening` (server part) | one fixed request, no input | schema equality in `compare.py` (empty input); `compact_keeps_whitelist_error_and_timeout_id` |
+| `test_scout_fullscan_hardening` (server part) | declarative job payload, invalid reference and severity rejected before the job is written | `full_scan_job_contains_only_declarative_inputs`, `argument_builders_match_python` |
+
+`compare.py` also runs the read-only tools against the live proxy and the tools with rejected
+inputs on both servers, so these rules hold at the MCP boundary too.
 
 ## Keeping the port in sync
 

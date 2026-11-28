@@ -105,8 +105,12 @@ fn image_identity_match(row: &Value, inspect: &Value, image: &Value) -> Option<b
 }
 
 pub fn inventory() -> Result<Inventory, String> {
-    let rows = api_json("/containers/json?all=1")?;
-    let images = api_json("/images/json?all=0&manifests=1")?;
+    inventory_from(&api_json)
+}
+
+fn inventory_from(fetch: &dyn Fn(&str) -> Result<Value, String>) -> Result<Inventory, String> {
+    let rows = fetch("/containers/json?all=1")?;
+    let images = fetch("/images/json?all=0&manifests=1")?;
     let (Value::Array(rows), Value::Array(images)) = (rows, images) else {
         return Err("Docker inventory response is unavailable".into());
     };
@@ -121,7 +125,7 @@ pub fn inventory() -> Result<Inventory, String> {
         if inspections.contains_key(&id) {
             continue;
         }
-        match api_json(&format!("/containers/{}/json", quote(&id))) {
+        match fetch(&format!("/containers/{}/json", quote(&id))) {
             Ok(inspect) => {
                 if !inspect.is_object() || !py_truthy(get(&inspect, "Image")) {
                     failed.push(json!(id));
@@ -158,7 +162,11 @@ pub fn expected_projects() -> Vec<String> {
 pub fn desired_state() -> Value {
     let mut payload = Map::new();
     payload.insert("action".into(), json!("compose_desired_state"));
-    match runner_request(&crate::control::control_dir(), payload, Duration::from_secs(8)) {
+    desired_state_from(runner_request(&crate::control::control_dir(), payload, Duration::from_secs(8)))
+}
+
+fn desired_state_from(raw: Result<Value, String>) -> Value {
+    match raw {
         Ok(mut state) => {
             if get(&state, "status") != &json!("succeeded") {
                 let status = state.get("status").cloned().unwrap_or(json!("unavailable"));
@@ -178,10 +186,14 @@ pub fn desired_state() -> Value {
 /// `GET /dockerlocal/runtime-source-drift` normalized as in Python; error names match
 /// the Python exception types for the common cases.
 pub fn source_audit() -> Value {
+    source_audit_from(api_json("/dockerlocal/runtime-source-drift"))
+}
+
+fn source_audit_from(raw: Result<Value, String>) -> Value {
     let unavailable = |name: &str| {
         json!({"status": "unavailable", "checked_files": 0, "drift": [], "errors": [{"error": name}]})
     };
-    match api_json("/dockerlocal/runtime-source-drift") {
+    match raw {
         Ok(mut v) if v.is_object() && py_truthy(get(&v, "status")) => {
             let m = v.as_object_mut().unwrap();
             m.entry("checked_files").or_insert(json!(0));
@@ -609,4 +621,59 @@ mod tests {
         assert_eq!(audit["summary"], json!({"images": 3, "in_use": 1, "unused": 2, "unknown": 0,
             "safe_superseded_candidates": 0, "repository_superseded_hints": 1}));
     }
+    #[test]
+    fn failed_inspection_keeps_the_list_fallback_and_hides_error_details() {
+        let id = "a".repeat(64);
+        let image_id = format!("sha256:{}", "1".repeat(64));
+        let fetch = |path: &str| -> Result<Value, String> {
+            match path {
+                "/containers/json?all=1" => Ok(json!([{"Id": id, "Names": ["/avanza-mcp-gateway"], "Image": "node:26",
+                    "ImageID": image_id, "State": "running", "Status": "Up", "Labels": {}}])),
+                "/images/json?all=0&manifests=1" => Ok(json!([{"Id": image_id}])),
+                _ => Err("internal detail must stay private".into()),
+            }
+        };
+        let inv = inventory_from(&fetch).unwrap();
+        assert_eq!(inv.failed, vec![json!(id)]);
+        let desired = desired_state_from(Ok(json!({"status": "timeout"})));
+        let source = source_audit_from(Err("internal detail must stay private".into()));
+        let audit = deployment_audit(&inv, &desired, &source, &["dockerlocal".into()], &|_| Err("internal detail".into()), 1);
+        let usage = image_usage_audit(&inv);
+        assert_eq!(usage["images"][0]["in_use_by"], json!(["avanza-mcp-gateway"]));
+        assert_eq!(audit["compose_desired_state"]["status"], json!("timeout"));
+        assert_eq!(audit["runtime_source_audit"]["status"], json!("unavailable"));
+        assert!(!format!("{audit}{usage}").contains("internal detail"));
+    }
+
+    #[test]
+    fn revision_is_recorded_only_from_complete_labels() {
+        let row = json!([{"Id": "c9", "Names": ["/mcp"], "Image": "dockerlocal-mcp:local", "ImageID": format!("sha256:{}", "b".repeat(64)),
+            "State": "running", "Status": "Up", "Labels": {}}]);
+        let inv = Inventory { rows: row.as_array().unwrap().clone(), images: vec![], inspections: HashMap::new(), failed: vec![] };
+        let audit = |labels: Value| deployment_audit(&inv, &json!({}), &json!({}), &[], &|_| Ok(json!({"Config": {"Labels": labels.clone()}})), 1);
+        let recorded = audit(json!({"org.opencontainers.image.revision": "c".repeat(40),
+            "org.opencontainers.image.source": "https://github.com/example/repo"}));
+        assert_eq!(recorded["image_provenance"][0]["status"], json!("recorded"));
+        for labels in [
+            json!({"org.opencontainers.image.revision": "main"}),
+            json!({"org.opencontainers.image.revision": "c".repeat(40), "org.opencontainers.image.source": "https://gitlab.com/x/y"}),
+            json!({}),
+        ] {
+            assert_eq!(audit(labels)["image_provenance"][0]["status"], json!("unknown"));
+        }
+    }
+
+    #[test]
+    fn only_verified_rust_mode_retains_stopped_legacy_services() {
+        let row = json!({"Id": "c8", "Names": ["/firecrawl-redis-1"], "Image": "redis:8", "ImageID": "sha256:r", "State": "exited",
+            "Status": "Exited (0)", "Labels": {"com.docker.compose.project": "firecrawl", "com.docker.compose.service": "redis"}});
+        let inv = Inventory { rows: vec![row], images: vec![], inspections: HashMap::new(), failed: vec![] };
+        let audit = |mode: Value| deployment_audit(&inv, &json!({"projects": {"firecrawl": {"engine_mode": mode, "services": {}}}}),
+            &json!({}), &[], &|_| Ok(json!({})), 1);
+        let rust = audit(json!("rust"));
+        assert_eq!((rust["retained_legacy"].as_array().unwrap().len(), rust["stopped_or_unhealthy"].as_array().unwrap().len()), (1, 0));
+        let node = audit(json!("node"));
+        assert_eq!((node["retained_legacy"].as_array().unwrap().len(), node["stopped_or_unhealthy"].as_array().unwrap().len()), (0, 1));
+    }
+
 }
