@@ -131,4 +131,6 @@ foreach ($Case in @(
     }
 }
 Remove-Item Function:\docker
+# The mock's last exit code would otherwise become this script's own.
+$global:LASTEXITCODE = 0
 Write-Output 'REVIEWED_RUNTIME_GATE_FIXTURES_OK'
