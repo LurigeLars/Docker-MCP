@@ -77,5 +77,16 @@
     "scout_recommendations": "adbc5504662c4b127ddf49086cecf263d035df831aca825fa999db1c9495f36d",
     "scout_sbom": "152384163ae1ebd228a65223177a8b8531510be361087f35957b1949f5accfae"
   },
-  "unclassified_tools": []
+  "unclassified_tools": [],
+  "usage": {
+    "BUCKETS": "afd38c7748e57cdce45c36ee4b9334f3141852ca3b80dfb2a0b4cf9560ce760d",
+    "CODES": "b79c50f352626b044e2569abf74162ea8b46800ffb5710228d46b080a8fa3b0e",
+    "NAME": "8e403fb7b5ece68693437fff5c40cd5285bbbf119e527152a32204f8783bf072",
+    "RETENTION": "112cbd34f78c6747a43d25d26beb184820b2a83cb93ae6f448d444978147fcc9",
+    "UsageStore": "6af5a397ad7fd7c88288065419842143ba9afa21764929263dc64aab42cff358",
+    "exception_code": "b83bfbafda6a9f33b9a2fde9d33dd82e30ce2bc4cff3b2f7f133467b0c21c98e",
+    "install_tool_usage": "52796265153081027374b17cc689a0a4f3fc3ab1360120be5c610d00a3fbd44c",
+    "observe_call": "9d31962bea0b683ff2ced55364466563daf67b2fb0f84b724131df48282abc85",
+    "result_code": "42c2a871f440ea582b4f124690288180aaf661099961a87cf1e3c5fb5025ec9e"
+  }
 }

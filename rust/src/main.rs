@@ -1,5 +1,6 @@
 //! DockerLocal MCP in Rust, ported tool by tool from server.py with parity checks.
-//! Batches 1-5: Docker API reads, host runner/control-file tools, audits, proxy writes and Scout.
+//! Batches 1-6: Docker API reads, host runner/control-file tools, audits, proxy writes, Scout
+//! and tool-usage statistics.
 //! Not wired into any deployment yet.
 
 mod audit;
@@ -7,13 +8,19 @@ mod control;
 mod docker;
 mod scout;
 mod text;
+mod usage;
 mod writes;
 
+use std::{sync::Arc, time::Instant};
+
 use rmcp::{
-    ServiceExt,
-    handler::server::wrapper::{Json, Parameters},
-    model::{CallToolResult, ContentBlock},
-    schemars, tool, tool_router,
+    ErrorData, RoleServer, ServerHandler, ServiceExt,
+    handler::server::{router::tool::ToolRouter, tool::ToolCallContext, wrapper::{Json, Parameters}},
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation, ListToolsResult,
+        PaginatedRequestParams, ServerCapabilities, ServerConfig,
+    },
+    schemars, service::RequestContext, tool, tool_router,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -218,11 +225,83 @@ async fn scout_run(images: Vec<String>, args: Vec<String>) -> Result<CallToolRes
     Ok(string_result(output))
 }
 
-#[derive(Clone)]
-struct DockerLocal;
+#[derive(Deserialize, schemars::JsonSchema)]
+struct ToolUsageArgs {
+    #[serde(default = "seven")]
+    #[schemars(range(min = 1, max = 30))]
+    days: i64,
+    #[serde(default = "fifty")]
+    #[schemars(range(min = 1, max = 100))]
+    limit: i64,
+    #[serde(default)]
+    #[schemars(length(max = 64))]
+    tool: Option<String>,
+}
+fn seven() -> i64 {
+    7
+}
+fn fifty() -> i64 {
+    50
+}
 
-#[tool_router(server_handler)]
+#[derive(Clone)]
+struct DockerLocal {
+    tool_router: ToolRouter<Self>,
+    usage: Arc<usage::Store>,
+}
+
 impl DockerLocal {
+    fn new() -> Self {
+        let tool_router = Self::tool_router();
+        let names = tool_router.list_all().into_iter().map(|t| t.name.to_string()).collect();
+        Self { tool_router, usage: Arc::new(usage::Store::from_env(names)) }
+    }
+}
+
+impl ServerHandler for DockerLocal {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("DockerLocal", env!("CARGO_PKG_VERSION")))
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        Ok(ListToolsResult::with_all_items(self.tool_router.list_all()))
+    }
+
+    /// One usage record per call; observability never changes the result.
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let name = request.name.to_string();
+        let started = Instant::now();
+        let result = self.tool_router.call(ToolCallContext::new(self, request, context)).await;
+        self.usage.record(&name, started.elapsed().as_secs_f64() * 1000.0, usage::code_for(&result));
+        result
+    }
+}
+
+#[tool_router]
+impl DockerLocal {
+    #[tool(description = "Local per-tool counts, latency, errors and unobserved tools (1-30 UTC days).",
+           annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
+    async fn tool_usage(&self, Parameters(a): Parameters<ToolUsageArgs>) -> Result<Json<Value>, String> {
+        if !(1..=30).contains(&a.days) || !(1..=100).contains(&a.limit) || a.tool.as_ref().is_some_and(|t| t.chars().count() > 64) {
+            return Err("Input validation error".into());
+        }
+        let usage = self.usage.clone();
+        let report = blocking(move || {
+            Ok(usage.report(a.days, a.limit as usize, a.tool.as_deref())
+                .unwrap_or_else(|_| json!({"success": false, "error": "Tool usage report unavailable"})))
+        }).await?;
+        Ok(Json(report))
+    }
+
     #[tool(description = "List local Docker containers without modifying them.",
            annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     async fn containers_list(&self, Parameters(a): Parameters<ListArgs>) -> Result<CallToolResult, String> {
@@ -608,7 +687,10 @@ be an active Dockerfile build-stage/base dependency.",
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let service = DockerLocal.serve(rmcp::transport::stdio()).await?;
+    let server = DockerLocal::new();
+    let usage = server.usage.clone();
+    let service = server.serve(rmcp::transport::stdio()).await?;
     service.waiting().await?;
+    usage.flush();
     Ok(())
 }

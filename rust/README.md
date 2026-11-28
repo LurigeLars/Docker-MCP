@@ -17,7 +17,8 @@ Response times are set by the Docker API and do not change.
 | 3. Audits | `mcp_deployment_audit`, `image_usage_audit` | Ported. Unit test requires full-structure equality with `server.py`'s own output on a fixture (`src/audit_golden.json`, produced by running the Python functions in the production image); 81/81 live paired calls equal |
 | 4. Writes through the proxy | `image_pull`, `container_restart`, `image_prune_dangling`, `cleanup_superseded_images`, `cleanup_stale_mcp_containers`, `compose_redeploy` | Ported. Unit tests pin every validation rule and the exact proxy targets `urllib` builds (all accepted by `proxy.allowed`); a fake-proxy test checks POSTs carry no body and no chunked encoding. Live parity only on rejected inputs and one re-pull of a present tag; nothing is restarted, pruned, cleaned or redeployed |
 | 5. Docker Scout | `scout_quickview`, `scout_cves`, `scout_full_scan`, `scout_recommendations`, `scout_sbom`, `scout_compare` | Ported. The static `docker-scout` (same pinned 1.30.0 digest as the Python image) and CA roots ship in the `FROM scratch` image (276 MB, almost all Scout). Hub credentials are read only from the tmpfs files and passed only to the subprocess; one scan at a time; optional per-job cache; merged stdout/stderr; timeout. Unit tests cover argument building, credential handling, output merging, errors and timeout; live parity runs real SBOM indexing on both servers. `scout_full_scan` queues a host job and is never run by the parity script |
-| 6. Runtime | tool-usage statistics, streamable HTTP transport, server instructions, full tool-list/schema/annotation parity, hardening tests | Planned. Then side by side on one stdio client before any switch |
+| 6a. Tool-usage statistics | `tool_usage` | Ported. `usage.rs` keeps tool_usage.py's SQLite schema, buckets, codes, 30-day retention and report; `call_tool` times every call (rmcp has no middleware). Parity: identical reports after the same call sequence, and a Rust server reads the database Python wrote. Undecodable arguments count as VALIDATION, as pydantic errors do |
+| 6b. HTTP and schemas | streamable HTTP transport, server instructions, `outputSchema` and `additionalProperties` parity, then the hardening tests and a side-by-side run on one stdio client | Planned |
 
 Scout stays inside the server image: it is a static binary, so the image becomes roughly
 210 MB instead of 609 MB without a new service, without letting the socket proxy create
@@ -26,7 +27,7 @@ containers, and without moving the Hub credentials.
 ## Build and check
 
 ```powershell
-docker build -t dockerlocal-rs:batch5 rust
+docker build -t dockerlocal-rs:batch6a rust
 python rust/compare.py 3
 ```
 
@@ -40,7 +41,7 @@ its call list. It mounts the real `/control` dir and gives `/tmp` the production
 (Scout exports the image there; 64 MB made Scout fail identically on both servers).
 
 It also compares the definition of every ported tool with `server.py`'s: description,
-annotations, required arguments, defaults and enum values (31/31 equal at batch 5).
+annotations, required arguments, defaults and enum values (32/32 equal at batch 6a, including `tool_usage`).
 Host state can change between the two calls of a pair (another chat starts a container,
 disk use moves): live measurements are listed in `VOLATILE`, Docker's human status text is
 ignored, and a mismatching pair is retried once and only reported if it persists.
@@ -62,6 +63,8 @@ or when the ported list and the Rust tools differ. Update `rust/` to match, then
   Python's behaviour, including Unicode `\b`/`\s` semantics.
 - Tools that return a pre-serialized JSON string in Python (no return annotation) return
   plain text only in Rust too: no `structuredContent`, no `outputSchema`.
+- `tool_usage` reports come from per-server usage volumes in the parity run; `compare.py` removes
+  those volumes first and compares reports with latency fields ignored.
 - Known, accepted differences: a runner `error` that is not a string is rendered as JSON
   instead of Python's repr; input schemas do not yet carry `additionalProperties: false`
   (batch 6).

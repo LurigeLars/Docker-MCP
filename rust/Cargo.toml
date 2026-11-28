@@ -14,6 +14,7 @@ schemars = "1"
 ureq = { version = "3", default-features = false }
 regex = "1"
 uuid = { version = "1", features = ["v4"] }
+rusqlite = { version = "0.41", default-features = false, features = ["bundled"] }
 
 [profile.release]
 opt-level = "s"
