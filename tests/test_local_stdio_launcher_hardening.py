@@ -60,6 +60,10 @@ class LocalStdioLauncherTests(unittest.TestCase):
         self.assertNotIn("C:\\", LAUNCHER)
         self.assertNotIn("'-v'", LAUNCHER)
 
+    def test_image_choice_is_a_fixed_pair_not_an_environment_string(self):
+        self.assertIn("process.env.DOCKERLOCAL_SERVER === 'rust' ? 'dockerlocal-rs:local' : 'dockerlocal-mcp:local'", LAUNCHER)
+        self.assertNotIn("DOCKERLOCAL_IMAGE", LAUNCHER)
+
 
 if __name__ == "__main__":
     unittest.main()

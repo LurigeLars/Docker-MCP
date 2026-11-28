@@ -8,6 +8,7 @@ mod control;
 mod docker;
 mod schemas;
 mod scout;
+mod secrets;
 mod text;
 mod usage;
 mod writes;
@@ -741,6 +742,10 @@ async fn serve_http(server: DockerLocal) -> Result<(), Box<dyn std::error::Error
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = secrets::run(&args) {
+        std::process::exit(code);
+    }
     let server = DockerLocal::new();
     let usage = server.usage.clone();
     let transport = std::env::var("DOCKERLOCAL_MCP_TRANSPORT").unwrap_or_else(|_| "stdio".into()).trim().to_lowercase();

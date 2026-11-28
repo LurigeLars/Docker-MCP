@@ -52,6 +52,13 @@ class DockerLocalScoutHardeningTests(unittest.TestCase):
         self.assertIn('arguments = @("Up")', RUNTIME)
         self.assertIn("required_files", RUNTIME)
 
+    def test_shellless_rust_image_uses_the_bounded_secret_subcommands(self) -> None:
+        self.assertIn("Test-ShelllessServer", RUNTIME)
+        self.assertIn('"/dockerlocal-rs", "--write-secret", $Path', RUNTIME)
+        self.assertIn("/dockerlocal-rs --secret-present $Path", RUNTIME)
+        # Python images keep the original shell path.
+        self.assertIn("umask 077; cat > '$Path'", RUNTIME)
+
     def test_existing_mcp_edge_recovery_is_normalized_to_positional_action(self) -> None:
         self.assertIn('[string]$existingRuntime.name -eq "mcp-edge"', RUNTIME)
         self.assertIn('$existingRuntime.recovery.arguments = @("Up")', RUNTIME)
