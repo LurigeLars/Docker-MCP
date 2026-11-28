@@ -25,6 +25,8 @@ if (!process.env.LOCALAPPDATA) fail('LOCALAPPDATA is required');
 const client = String(process.env.DOCKERLOCAL_CLIENT || 'local')
   .toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 24) || 'local';
 const control = join(process.env.LOCALAPPDATA, 'DockerLocalMCP', 'control');
+// A fixed choice between the two reviewed images, never a free image string from the environment.
+const image = process.env.DOCKERLOCAL_SERVER === 'rust' ? 'dockerlocal-rs:local' : 'dockerlocal-mcp:local';
 
 // ponytail: the launcher pid alone keeps names unique among live launchers; add a random
 // suffix if a leftover container ever blocks a reused pid.
@@ -45,7 +47,7 @@ const child = spawn('docker', [
   '--pids-limit', '128',
   '--memory', '4g',
   '--cpus', '1.0',
-  'dockerlocal-mcp:local',
+  image,
 ], { stdio: 'inherit', windowsHide: true });
 
 child.on('error', err => fail(err.message));

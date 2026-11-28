@@ -173,16 +173,39 @@ function Write-RuntimeSecret {
         [Parameter(Mandatory)][string]$Path
     )
 
-    [void](Invoke-DockerWithExactStdin -InputText $Value -Arguments @(
-        "exec", "-i", $Container,
-        "sh", "-c",
-        "umask 077; cat > '$Path'"
-    ))
+    if (Test-ShelllessServer) {
+        [void](Invoke-DockerWithExactStdin -InputText $Value -Arguments @(
+            "exec", "-i", $Container, "/dockerlocal-rs", "--write-secret", $Path
+        ))
+    } else {
+        [void](Invoke-DockerWithExactStdin -InputText $Value -Arguments @(
+            "exec", "-i", $Container,
+            "sh", "-c",
+            "umask 077; cat > '$Path'"
+        ))
+    }
 
-    & docker exec $Container test -s $Path
-    if ($LASTEXITCODE -ne 0) {
+    if (-not (Test-RuntimeSecret -Path $Path)) {
         throw "Runtime secret file was not materialized: $Path"
     }
+}
+
+# The Rust image is FROM scratch: no sh, cat or test. Its binary has the same two operations,
+# limited to the two Scout secret paths.
+function Test-ShelllessServer {
+    $entrypoint = & docker inspect $Container --format "{{json .Config.Entrypoint}}" 2>$null
+    return ($LASTEXITCODE -eq 0 -and $entrypoint -eq '["/dockerlocal-rs"]')
+}
+
+function Test-RuntimeSecret {
+    param([Parameter(Mandatory)][string]$Path)
+
+    if (Test-ShelllessServer) {
+        & docker exec $Container /dockerlocal-rs --secret-present $Path 2>$null
+    } else {
+        & docker exec $Container test -s $Path 2>$null
+    }
+    return ($LASTEXITCODE -eq 0)
 }
 
 function Test-LongLivedScoutEnvAbsent {
@@ -341,11 +364,8 @@ function Show-Status {
     if ($LASTEXITCODE -eq 0 -and $state -eq "true") {
         $running = $true
 
-        & docker exec $Container test -s $UserSecretPath 2>$null
-        $userRuntimePresent = ($LASTEXITCODE -eq 0)
-
-        & docker exec $Container test -s $PasswordSecretPath 2>$null
-        $passwordRuntimePresent = ($LASTEXITCODE -eq 0)
+        $userRuntimePresent = Test-RuntimeSecret -Path $UserSecretPath
+        $passwordRuntimePresent = Test-RuntimeSecret -Path $PasswordSecretPath
 
         $longLivedEnvAbsent = Test-LongLivedScoutEnvAbsent
     }

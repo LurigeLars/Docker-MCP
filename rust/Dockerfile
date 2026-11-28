@@ -14,6 +14,9 @@ RUN cargo test --release $CARGO_LOCKED \
     && mkdir -m 0700 /usage && chown 65532:65532 /usage
 
 FROM scratch
+# Same provenance labels as the Python image; unlabelled builds stay explicitly "unknown".
+ARG SOURCE_REVISION=unknown
+LABEL org.opencontainers.image.source="https://github.com/LurigeLars/Docker-MCP"       org.opencontainers.image.revision="${SOURCE_REVISION}"
 COPY --from=build --chmod=0555 /dockerlocal-rs /dockerlocal-rs
 # docker-scout is static; it needs CA roots for Docker Hub and a writable /tmp (tmpfs at runtime).
 COPY --from=scout --chmod=0555 /docker-scout /usr/local/bin/docker-scout
