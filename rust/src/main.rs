@@ -1,26 +1,32 @@
 //! DockerLocal MCP in Rust, ported tool by tool from server.py with parity checks.
-//! Batches 1-6: Docker API reads, host runner/control-file tools, audits, proxy writes, Scout
-//! and tool-usage statistics.
+//! Batches 1-6: Docker API reads, host runner/control-file tools, audits,
+//! proxy writes, Scout, tool-usage statistics, schemas and the streamable HTTP transport.
 //! Not wired into any deployment yet.
 
 mod audit;
 mod control;
 mod docker;
+mod schemas;
 mod scout;
 mod text;
 mod usage;
 mod writes;
 
-use std::{sync::Arc, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Instant,
+};
 
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, tool::ToolCallContext, wrapper::{Json, Parameters}},
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation, ListToolsResult,
-        PaginatedRequestParams, ServerCapabilities, ServerConfig,
+        PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
     },
     schemars, service::RequestContext, tool, tool_router,
+    transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager},
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -247,14 +253,26 @@ fn fifty() -> i64 {
 #[derive(Clone)]
 struct DockerLocal {
     tool_router: ToolRouter<Self>,
+    tools: Arc<Vec<Tool>>,
+    /// Allowed argument names per tool: the `additionalProperties: false` check rmcp does not do.
+    arguments: Arc<HashMap<String, HashSet<String>>>,
     usage: Arc<usage::Store>,
 }
 
 impl DockerLocal {
     fn new() -> Self {
         let tool_router = Self::tool_router();
-        let names = tool_router.list_all().into_iter().map(|t| t.name.to_string()).collect();
-        Self { tool_router, usage: Arc::new(usage::Store::from_env(names)) }
+        let mut tools = tool_router.list_all();
+        let mut arguments = HashMap::new();
+        for tool in &mut tools {
+            let schema = schemas::input_schema(Value::Object((*tool.input_schema).clone()));
+            let names = schema["properties"].as_object().into_iter().flatten().map(|(k, _)| k.clone()).collect();
+            arguments.insert(tool.name.to_string(), names);
+            tool.input_schema = Arc::new(schema.as_object().cloned().unwrap_or_default());
+            tool.output_schema = schemas::output_schema(&tool.name).map(|s| Arc::new(s.as_object().cloned().unwrap_or_default()));
+        }
+        let names = tools.iter().map(|t| t.name.to_string()).collect();
+        Self { tool_router, tools: Arc::new(tools), arguments: Arc::new(arguments), usage: Arc::new(usage::Store::from_env(names)) }
     }
 }
 
@@ -269,7 +287,7 @@ impl ServerHandler for DockerLocal {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult::with_all_items(self.tool_router.list_all()))
+        Ok(ListToolsResult::with_all_items(self.tools.as_ref().clone()))
     }
 
     /// One usage record per call; observability never changes the result.
@@ -280,6 +298,14 @@ impl ServerHandler for DockerLocal {
     ) -> Result<CallToolResponse, ErrorData> {
         let name = request.name.to_string();
         let started = Instant::now();
+        // Same rejection as FastMCP's additionalProperties: false, before the tool runs.
+        if let (Some(allowed), Some(args)) = (self.arguments.get(&name), &request.arguments) {
+            if let Some(extra) = args.keys().find(|k| !allowed.contains(*k)) {
+                let error = format!("failed to deserialize parameters: unexpected argument '{extra}'");
+                self.usage.record(&name, started.elapsed().as_secs_f64() * 1000.0, "VALIDATION");
+                return Ok(CallToolResult::error(vec![ContentBlock::text(error)]).into());
+            }
+        }
         let result = self.tool_router.call(ToolCallContext::new(self, request, context)).await;
         self.usage.record(&name, started.elapsed().as_secs_f64() * 1000.0, usage::code_for(&result));
         result
@@ -685,12 +711,42 @@ be an active Dockerfile build-stage/base dependency.",
     }
 }
 
+/// Hosts the container is reached as: the gateway's upstream name (with and without port),
+/// the container name and loopback. Any other Host is rejected (DNS rebinding).
+const ALLOWED_HOSTS: [&str; 7] = [
+    "mcp", "mcp:8811", "dockerlocal-mcp-http", "dockerlocal-mcp-http:8811", "localhost", "127.0.0.1", "::1",
+];
+
+/// SIGTERM (docker stop): PID 1 ignores it without a handler, so flush and leave cleanly.
+async fn terminated() {
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM handler");
+    term.recv().await;
+}
+
+async fn serve_http(server: DockerLocal) -> Result<(), Box<dyn std::error::Error>> {
+    let host = std::env::var("DOCKERLOCAL_MCP_HOST").unwrap_or_else(|_| "0.0.0.0".into());
+    let port: u16 = std::env::var("DOCKERLOCAL_MCP_PORT").unwrap_or_else(|_| "8811".into()).parse()?;
+    let config = StreamableHttpServerConfig::default().with_allowed_hosts(ALLOWED_HOSTS);
+    let service = StreamableHttpService::new(move || Ok(server.clone()), Arc::new(LocalSessionManager::default()), config);
+    let router = axum::Router::new().nest_service("/mcp", service);
+    let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
+    axum::serve(listener, router).with_graceful_shutdown(terminated()).await?;
+    Ok(())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let server = DockerLocal::new();
     let usage = server.usage.clone();
-    let service = server.serve(rmcp::transport::stdio()).await?;
-    service.waiting().await?;
+    let transport = std::env::var("DOCKERLOCAL_MCP_TRANSPORT").unwrap_or_else(|_| "stdio".into()).trim().to_lowercase();
+    match transport.as_str() {
+        "stdio" => {
+            let service = server.serve(rmcp::transport::stdio()).await?;
+            tokio::select! { _ = service.waiting() => {}, _ = terminated() => {} }
+        }
+        "http" | "streamable-http" => serve_http(server).await?,
+        other => return Err(format!("Unsupported DOCKERLOCAL_MCP_TRANSPORT: {other}").into()),
+    }
     usage.flush();
     Ok(())
 }

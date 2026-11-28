@@ -6,8 +6,9 @@ publish = false
 description = "DockerLocal MCP server in Rust, ported from server.py tool by tool with parity checks. Not deployed yet."
 
 [dependencies]
-rmcp = { version = "=3.11.0", default-features = false, features = ["server", "macros", "transport-io"] }
-tokio = { version = "1", features = ["rt", "macros", "io-std"] }
+rmcp = { version = "=3.11.0", default-features = false, features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
+tokio = { version = "1", features = ["rt", "macros", "io-std", "net", "signal"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 schemars = "1"
