@@ -313,6 +313,16 @@ mod tests {
     }
 
     #[test]
+    fn aliases_reject_path_like_or_spaced_input() {
+        for bad in ["../x", "a/b", "a b", "-x", "", "a\\b", ".hidden"] {
+            assert!(alias(bad.into()).is_err(), "{bad}");
+        }
+        for good in ["docker-mcp", "Desktop-tradingview-mcp", "a.b_c-1"] {
+            assert!(alias(good.into()).is_ok(), "{good}");
+        }
+    }
+
+    #[test]
     fn job_files_round_trip_and_truncate() {
         let dir = tempdir("jobs");
         let mut payload = Map::new();
@@ -321,6 +331,7 @@ mod tests {
         let written: Value = serde_json::from_str(&fs::read_to_string(dir.join("requests").join(format!("{id}.json"))).unwrap()).unwrap();
         assert_eq!(written["job_id"], json!(id));
         assert_eq!(written["action"], json!("repo_status"));
+        assert_eq!(written.as_object().unwrap().keys().collect::<Vec<_>>(), vec!["job_id", "created_unix", "action"]);
         assert!(written["created_unix"].as_i64().unwrap() > 0);
         assert_eq!(read_job(&dir, &id).unwrap()["status"], "queued");
         assert!(read_job(&dir, "../etc").is_err());

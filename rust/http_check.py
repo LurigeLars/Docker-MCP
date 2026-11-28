@@ -9,7 +9,7 @@ import time
 
 SERVERS = {
     "python": ("dockerlocal-mcp:local", 18811),
-    "rust": ("dockerlocal-rs:batch6b", 18812),
+    "rust": ("dockerlocal-rs:batch6c", 18812),
 }
 NETWORK = "dockerlocal_default"
 API = "http://dockerlocal-socket-proxy:2375"

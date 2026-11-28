@@ -44,7 +44,10 @@ pub fn assert_image_size(image: &str) -> Result<(), String> {
     if limit <= 0 {
         return Ok(());
     }
-    let raw = api_json(&format!("/images/{}/json", quote(image)))?;
+    check_image_size(image, &api_json(&format!("/images/{}/json", quote(image)))?, limit)
+}
+
+fn check_image_size(image: &str, raw: &Value, limit: i64) -> Result<(), String> {
     let size = py_int_or_zero(raw.get("Size")).unwrap_or(0);
     if size > limit {
         return Err(format!(
@@ -106,12 +109,18 @@ impl Drop for TempDir {
 /// `_scout`: run docker-scout with merged stdout/stderr, a timeout, bounded output and
 /// the last 12 000 characters in the error when it fails.
 pub fn run(args: &[String], timeout: Duration) -> Result<String, String> {
-    run_binary(SCOUT_BIN, args, timeout, scout_env())
+    run_binary(SCOUT_BIN, args, timeout, scout_env(), env_flag("DOCKER_SCOUT_EPHEMERAL_CACHE"))
 }
 
-fn run_binary(bin: &str, args: &[String], timeout: Duration, mut env: Vec<(String, String)>) -> Result<String, String> {
+fn run_binary(
+    bin: &str,
+    args: &[String],
+    timeout: Duration,
+    mut env: Vec<(String, String)>,
+    ephemeral_cache: bool,
+) -> Result<String, String> {
     let _guard = SCOUT_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let _cache = if env_flag("DOCKER_SCOUT_EPHEMERAL_CACHE") {
+    let _cache = if ephemeral_cache {
         let dir = TempDir::new(Path::new("/tmp"))?;
         env.retain(|(k, _)| k != "DOCKER_SCOUT_CACHE_DIR");
         env.push(("DOCKER_SCOUT_CACHE_DIR".into(), dir.0.to_string_lossy().into_owned()));
@@ -251,7 +260,7 @@ mod tests {
 
     #[cfg(unix)]
     fn sh(script: &str, env: Vec<(String, String)>, timeout: u64) -> Result<String, String> {
-        run_binary("/bin/sh", &s(&["-c", script]), Duration::from_secs(timeout), env)
+        run_binary("/bin/sh", &s(&["-c", script]), Duration::from_secs(timeout), env, false)
     }
 
     #[cfg(unix)]
@@ -260,6 +269,40 @@ mod tests {
         assert_eq!(sh("echo out; echo err 1>&2", vec![], 5).unwrap(), "out\nerr\n");
         assert_eq!(sh("echo boom; exit 3", vec![], 5).unwrap_err(), "Docker Scout failed (3):\nboom\n");
         assert!(sh("sleep 5", vec![], 1).unwrap_err().contains("timed out"));
+    }
+
+    #[test]
+    fn large_images_are_refused_with_the_full_scan_hint() {
+        let error = check_image_size("img:1", &serde_json::json!({"Size": 2_000_000_000}), 1_000_000_000).unwrap_err();
+        assert!(error.contains("Use scout_full_scan for host-based scanning instead."), "{error}");
+        assert!(check_image_size("img:1", &serde_json::json!({"Size": 1}), 1_000_000_000).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scans_are_serialized_around_the_shared_cache() {
+        let started = Instant::now();
+        let jobs: Vec<_> = (0..2).map(|_| std::thread::spawn(|| sh("sleep 0.4", vec![], 5).unwrap())).collect();
+        jobs.into_iter().for_each(|j| { j.join().unwrap(); });
+        assert!(started.elapsed() >= Duration::from_millis(750));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ephemeral_cache_is_private_and_removed_after_the_run() {
+        let out = run_binary("/bin/sh", &s(&["-c", "echo $DOCKER_SCOUT_CACHE_DIR; stat -c %a $DOCKER_SCOUT_CACHE_DIR"]),
+            Duration::from_secs(5), vec![], true).unwrap();
+        let mut lines = out.lines();
+        let dir = std::path::PathBuf::from(lines.next().unwrap());
+        assert!(dir.starts_with("/tmp") && dir.file_name().unwrap().to_string_lossy().starts_with("docker-scout-"));
+        assert_eq!(lines.next(), Some("700"));
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn full_scan_job_contains_only_declarative_inputs() {
+        let job = full_scan_job("img", &s(&["high"]), true, false).unwrap();
+        assert_eq!(job.as_object().unwrap().keys().collect::<Vec<_>>(), vec!["action", "image", "severity", "only_fixed", "cisa_kev"]);
     }
 
     #[cfg(unix)]

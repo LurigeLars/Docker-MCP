@@ -19,7 +19,7 @@ NETWORK = "dockerlocal_default"
 API = "http://dockerlocal-socket-proxy:2375"
 SERVERS = {
     "python": "dockerlocal-mcp:local",
-    "rust": "dockerlocal-rs:batch6b",
+    "rust": "dockerlocal-rs:batch6c",
 }
 CALLS = [
     ("containers_list", {"include_stopped": True}),

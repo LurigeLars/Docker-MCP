@@ -68,6 +68,34 @@ struct ImageArg {
     image: String,
 }
 
+/// Container details without environment variables, command arguments or labels.
+fn inspect_projection(raw: &Value) -> Value {
+    let (state, config, host, net) = (get(raw, "State"), get(raw, "Config"), get(raw, "HostConfig"), get(raw, "NetworkSettings"));
+    let networks: Map<String, Value> = obj(get(net, "Networks")).iter().map(|(k, v)| {
+        (k.clone(), json!({"ip_address": get(v, "IPAddress"), "gateway": get(v, "Gateway"), "aliases": get(v, "Aliases")}))
+    }).collect();
+    let mounts: Vec<Value> = get(raw, "Mounts").as_array().into_iter().flatten().map(|m| json!({
+        "type": get(m, "Type"), "name": get(m, "Name"), "source": get(m, "Source"),
+        "destination": get(m, "Destination"), "rw": get(m, "RW"),
+    })).collect();
+    json!({
+        "id": get(raw, "Id"),
+        "name": get(raw, "Name").as_str().unwrap_or("").trim_start_matches('/'),
+        "image": get(config, "Image"), "image_id": get(raw, "Image"),
+        "created": get(raw, "Created"), "platform": get(raw, "Platform"),
+        "configured_user": get(config, "User").as_str().unwrap_or(""),
+        "restart_count": get(raw, "RestartCount"),
+        "state": {
+            "status": get(state, "Status"), "running": get(state, "Running"), "paused": get(state, "Paused"),
+            "restarting": get(state, "Restarting"), "started_at": get(state, "StartedAt"),
+            "finished_at": get(state, "FinishedAt"), "exit_code": get(state, "ExitCode"),
+            "health": get(get(state, "Health"), "Status"),
+        },
+        "restart_policy": get(get(host, "RestartPolicy"), "Name"),
+        "ports": get(net, "Ports"), "networks": networks, "mounts": mounts,
+    })
+}
+
 /// FastMCP's list contract: text is the bare array, structured content wraps it in "result".
 fn list_result(rows: Vec<Value>) -> CallToolResult {
     let text = Value::Array(rows.clone()).to_string();
@@ -347,30 +375,7 @@ impl DockerLocal {
     async fn container_inspect(&self, Parameters(a): Parameters<ContainerArg>) -> Result<Json<Value>, String> {
         let c = valid(&CONTAINER_REF, a.container, "Invalid container name or ID")?;
         let raw = blocking(move || api_json(&format!("/containers/{}/json", quote(&c)))).await?;
-        let (state, config, host, net) = (get(&raw, "State"), get(&raw, "Config"), get(&raw, "HostConfig"), get(&raw, "NetworkSettings"));
-        let networks: Map<String, Value> = obj(get(net, "Networks")).iter().map(|(k, v)| {
-            (k.clone(), json!({"ip_address": get(v, "IPAddress"), "gateway": get(v, "Gateway"), "aliases": get(v, "Aliases")}))
-        }).collect();
-        let mounts: Vec<Value> = get(&raw, "Mounts").as_array().into_iter().flatten().map(|m| json!({
-            "type": get(m, "Type"), "name": get(m, "Name"), "source": get(m, "Source"),
-            "destination": get(m, "Destination"), "rw": get(m, "RW"),
-        })).collect();
-        Ok(Json(json!({
-            "id": get(&raw, "Id"),
-            "name": get(&raw, "Name").as_str().unwrap_or("").trim_start_matches('/'),
-            "image": get(config, "Image"), "image_id": get(&raw, "Image"),
-            "created": get(&raw, "Created"), "platform": get(&raw, "Platform"),
-            "configured_user": get(config, "User").as_str().unwrap_or(""),
-            "restart_count": get(&raw, "RestartCount"),
-            "state": {
-                "status": get(state, "Status"), "running": get(state, "Running"), "paused": get(state, "Paused"),
-                "restarting": get(state, "Restarting"), "started_at": get(state, "StartedAt"),
-                "finished_at": get(state, "FinishedAt"), "exit_code": get(state, "ExitCode"),
-                "health": get(get(state, "Health"), "Status"),
-            },
-            "restart_policy": get(get(host, "RestartPolicy"), "Name"),
-            "ports": get(net, "Ports"), "networks": networks, "mounts": mounts,
-        })))
+        Ok(Json(inspect_projection(&raw)))
     }
 
     #[tool(description = "Read up to 1000 recent log lines from one container with basic secret redaction.",
@@ -749,4 +754,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     usage.flush();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw(config: Value) -> Value {
+        json!({"Id": "a".repeat(64), "Name": "/example", "Image": format!("sha256:{}", "b".repeat(64)),
+            "Created": "2026-09-28T00:00:00Z", "Platform": "linux", "RestartCount": 0,
+            "State": {"Status": "running", "Running": true, "ExitCode": 0}, "Config": config,
+            "HostConfig": {"RestartPolicy": {"Name": "unless-stopped"}},
+            "NetworkSettings": {"Networks": {}, "Ports": {}}, "Mounts": []})
+    }
+
+    #[test]
+    fn inspect_exposes_the_user_but_never_environment_command_or_labels() {
+        let out = inspect_projection(&raw(json!({"Image": "node:26", "User": "node",
+            "Env": ["SECRET=must-not-leak"], "Cmd": ["node", "/app/server.js"], "Labels": {"a": "label-secret"}})));
+        assert_eq!(out["configured_user"], json!("node"));
+        assert_eq!(out["name"], json!("example"));
+        let keys: Vec<&String> = out.as_object().unwrap().keys().collect();
+        assert!(!keys.iter().any(|k| ["Env", "Cmd", "Labels"].contains(&k.as_str())));
+        let text = out.to_string();
+        assert!(!text.contains("must-not-leak") && !text.contains("server.js") && !text.contains("label-secret"));
+        assert_eq!(inspect_projection(&raw(json!({"Image": "redis", "User": ""})))["configured_user"], json!(""));
+    }
+
+    #[test]
+    fn task_operation_rejects_arbitrary_values_and_repo_args_are_strict() {
+        assert!(serde_json::from_value::<TaskControlArgs>(json!({"task": "x", "operation": "delete"})).is_err());
+        assert!(serde_json::from_value::<TaskControlArgs>(json!({"task": "x", "operation": "restart"})).is_ok());
+        assert!(serde_json::from_value::<RepoArg>(json!({"repo": "docker-mcp"})).is_ok());
+    }
 }
