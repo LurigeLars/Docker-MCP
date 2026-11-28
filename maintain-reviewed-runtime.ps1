@@ -61,6 +61,24 @@ function Assert-ImageMatches([object]$State,[string]$ImageId) {
     $Actual = [string](& docker image inspect --platform $Platform --format '{{.Id}}' $ImageId)
     if ($LASTEXITCODE -ne 0 -or $Actual -cne [string]$Descriptor.digest) { throw 'Running platform manifest mismatch.' }
 }
+function Test-RustBackend {
+    $Entrypoint = [string](& docker inspect --format '{{json .Config.Entrypoint}}' dockerlocal-mcp-http 2>$null)
+    return ($LASTEXITCODE -eq 0 -and $Entrypoint -ceq '["/dockerlocal-rs"]')
+}
+# Present (0) or absent (10) only on an explicit answer from inside the container. docker exec exits
+# 1 for a missing container and 126/127 for a missing command; reading those as "no secret" would
+# recreate the container and lose it.
+function Test-RuntimeSecret([string]$Container,[string]$Path) {
+    if (Test-RustBackend) { & docker exec $Container /dockerlocal-rs --secret-present $Path 2>$null | Out-Null }
+    else { & docker exec $Container sh -c 'test -s "$1"; case $? in 0) exit 0;; 1) exit 10;; *) exit 11;; esac' sh $Path 2>$null | Out-Null }
+    if ($LASTEXITCODE -notin @(0,10)) { throw 'Runtime Scout secret state unknown.' }
+    return ($LASTEXITCODE -eq 0)
+}
+function Test-BackendProxy {
+    if (Test-RustBackend) { & docker exec dockerlocal-mcp-http /dockerlocal-rs --check-proxy 2>$null | Out-Null }
+    else { & docker exec dockerlocal-mcp-http python -c 'import json,urllib.request; assert isinstance(json.load(urllib.request.urlopen("http://dockerlocal-socket-proxy:2375/images/json?all=0&manifests=1",timeout=3)),list)' 2>$null | Out-Null }
+    return ($LASTEXITCODE -eq 0)
+}
 function Invoke-CheckedDocker([string[]]$Arguments) {
     & docker @Arguments
     if ($LASTEXITCODE -ne 0) { throw 'Fixed Docker maintenance command failed.' }
@@ -134,8 +152,7 @@ $Configured = @($SecretNames | Where-Object { Test-Path -LiteralPath (Join-Path 
 if ($Configured -notin @(0,2)) { throw 'Scout DPAPI configuration incomplete.' }
 if ($Target -ceq 'Backend' -and $Configured -eq 0) {
     foreach ($Name in $SecretNames) {
-        & docker exec $Container test -s "/run/dockerlocal-secrets/$Name" 2>$null
-        if ($LASTEXITCODE -eq 0) { throw 'Runtime Scout secret has no DPAPI restore source.' }
+        if (Test-RuntimeSecret $Container "/run/dockerlocal-secrets/$Name") { throw 'Runtime Scout secret has no DPAPI restore source.' }
     }
 }
 $Hydrator = Join-Path $LocalRoot 'dockerlocal-scout-runtime.ps1'
@@ -161,12 +178,13 @@ function Confirm-Ready([string]$Expected) {
     if ($Target -ceq 'Backend' -and $Configured -eq 2) {
         & $Hydrator -Action Hydrate -Container 'dockerlocal-mcp-http'
         if (-not $?) { throw 'Scout secret rehydration failed.' }
-        foreach ($Name in $SecretNames) { Invoke-CheckedDocker @('exec',$Container,'test','-s',"/run/dockerlocal-secrets/$Name") }
+        foreach ($Name in $SecretNames) {
+            if (-not (Test-RuntimeSecret $Container "/run/dockerlocal-secrets/$Name")) { throw 'Scout secret not materialized.' }
+        }
     }
     $Ready = $false
     for ($Attempt=0; $Attempt -lt 30; $Attempt++) {
-        & docker exec dockerlocal-mcp-http python -c 'import json,urllib.request; assert isinstance(json.load(urllib.request.urlopen("http://dockerlocal-socket-proxy:2375/images/json?all=0&manifests=1",timeout=3)),list)' 2>$null | Out-Null
-        $ProxyOk = $LASTEXITCODE -eq 0
+        $ProxyOk = Test-BackendProxy
         & docker exec dockerlocal-gateway node -e 'fetch("http://mcp:8811/mcp",{method:"POST",headers:{"Content-Type":"application/json","Accept":"application/json, text/event-stream"},body:JSON.stringify({jsonrpc:"2.0",id:1,method:"initialize",params:{protocolVersion:"2025-03-26",capabilities:{},clientInfo:{name:"maintenance",version:"1"}}}),signal:AbortSignal.timeout(3000)}).then(async r=>{const id=r.headers.get("mcp-session-id");await r.body?.cancel();if(id)await fetch("http://mcp:8811/mcp",{method:"DELETE",headers:{"Mcp-Session-Id":id},signal:AbortSignal.timeout(2000)}).catch(()=>{});process.exit(r.ok?0:1)}).catch(()=>process.exit(1))' 2>$null | Out-Null
         if ($ProxyOk -and $LASTEXITCODE -eq 0) { $Ready=$true; break }
         Start-Sleep -Seconds 2

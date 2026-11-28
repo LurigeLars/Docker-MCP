@@ -19,7 +19,7 @@ NETWORK = "dockerlocal_default"
 API = "http://dockerlocal-socket-proxy:2375"
 SERVERS = {
     "python": "dockerlocal-mcp:local",
-    "rust": "dockerlocal-rs:batch6c",
+    "rust": "dockerlocal-rs:local",
 }
 CALLS = [
     ("containers_list", {"include_stopped": True}),
@@ -83,7 +83,7 @@ VOLATILE = {"cpu_percent", "memory", "memory_percent", "network_rx", "network_tx
             "age_seconds", "updated_unix", "measured_unix", "created_unix",
             "available_bytes", "used_bytes", "used_percent", "timestamp_unix"}
 # Docker's human status text ("Up 5 minutes") changes between calls; runner status values do not.
-DOCKER_STATUS = re.compile(r"^(Up|Exited|Created|Restarting|Paused|Removing|Dead)")
+DOCKER_STATUS = re.compile(r"(?:Up|Exited|Created|Restarting|Paused|Removing|Dead)(?= |$)")
 SCOUT_LOG_TIME = re.compile(r'"time":"[^"]*"')
 CONTROL_DIR = os.path.join(os.environ["LOCALAPPDATA"], "DockerLocalMCP", "control")
 

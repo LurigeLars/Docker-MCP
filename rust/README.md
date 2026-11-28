@@ -21,7 +21,8 @@ Response times are set by the Docker API and do not change.
 | 6b. HTTP, schemas, server info | streamable HTTP transport, input/output schemas, `additionalProperties`, server name | Ported. `schemas.rs` turns the schemars output into the pydantic form (no `$schema`/`$defs`/`format`, nullable `anyOf`, `additionalProperties: false`) and adds the same output schemas per return type; unknown arguments are rejected before the tool runs. HTTP uses the same env variables as server.py on `/mcp`; `http_check.py` compares both servers over HTTP. SIGTERM flushes the usage buffer (PID 1 ignores it without a handler) |
 | 6c. Hardening tests | Rust equivalents for every hardening test that checks server behaviour (table below) | Ported. 41 unit tests; parity unchanged (94/94 calls, 32/32 definitions) |
 | 6d. Side by side | `DOCKERLOCAL_SERVER=rust` makes `local-mcp/stdio-launcher.mjs` start `dockerlocal-rs:local` instead of `dockerlocal-mcp:local` (fixed pair, no free image string). Scout credentials reach a scratch image through `--write-secret`/`--secret-present`, limited to the two tmpfs files; `dockerlocal-scout-runtime.ps1` picks the subcommands by entrypoint. Verified with a real launcher run: credentials present, Scout quickview works, start 0.47 s (Python 1.5-1.7 s) | Ready to run |
-| 6e. Switch | Decide after the side-by-side period. Before an HTTP switch: `runtime-supervisor.ps1` and `maintain-reviewed-runtime.ps1` still use `test -s` in the container and need the same subcommands | Needs the owner |
+| 6e. Behind the gateway | `gateway_check.py` runs both servers behind the unmodified `gateway.mjs` in the reviewed gateway image, on an isolated network with a test key. `runtime-supervisor.ps1` and `maintain-reviewed-runtime.ps1` work with the shell-less image (`--secret-present`, `--check-proxy`) | Verified |
+| 6f. Switch | Build and compose must point at the Rust image (`maintain-reviewed-runtime.ps1` still builds the Python `Dockerfile`), and the installed copies of `runtime-supervisor.ps1` and `dockerlocal-scout-runtime.ps1` must be reinstalled first | Needs the owner |
 
 Scout stays inside the server image: it is a static binary, so the image becomes roughly
 210 MB instead of 609 MB without a new service, without letting the socket proxy create
@@ -30,7 +31,7 @@ containers, and without moving the Hub credentials.
 ## Build and check
 
 ```powershell
-docker build -t dockerlocal-rs:batch6b rust
+docker build -t dockerlocal-rs:local rust
 python rust/compare.py 3
 ```
 
@@ -48,6 +49,23 @@ annotations, required arguments, defaults and enum values (32/32 equal at batch 
 Host state can change between the two calls of a pair (another chat starts a container,
 disk use moves): live measurements are listed in `VOLATILE`, Docker's human status text is
 ignored, and a mismatching pair is retried once and only reported if it persists.
+
+## Behind the gateway
+
+`gateway_check.py` (2026-11-28): all authentication cases, the allowlist block, 30 tool definitions,
+11 paired tool calls, sessions, the modern `2026-07-28` requests, 8 parallel slow calls, the maintenance
+readiness request and a replaced backend are equal. It uses no production container, `gateway.env` or
+Cloudflare. Accepted differences:
+
+- `initialize` advertises only `tools`; FastMCP also lists empty `logging`, `prompts` and `resources`.
+- `server/discover` lists every protocol version rmcp speaks; FastMCP lists only `2026-07-28`.
+- `DELETE` of a session answers 202 instead of 200.
+
+It found one real defect: without `TCP_NODELAY` the small SSE writes waited for delayed ACKs
+(median `image_inspect` 48 ms, 23 ms after the fix, Python 26 ms).
+
+Absent secrets answer with exit code 10, because `docker exec` itself exits 1 for a missing container
+and 126/127 for a missing command. The maintenance guard refuses anything but 0 or 10.
 
 ## Hardening test coverage
 
