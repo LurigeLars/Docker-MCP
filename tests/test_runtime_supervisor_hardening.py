@@ -50,6 +50,14 @@ class RuntimeSupervisorHealthTests(unittest.TestCase):
         self.assertIn("Expected exactly one runtime supervisor process after install", installer)
         self.assertIn('"Local\\DockerLocalRuntimeSupervisor"', SUPERVISOR)
 
+    def test_required_files_are_checked_in_shellless_images_too(self):
+        self.assertIn("Test-ContainerFile -Container $Container -Path $RequiredFile", HEALTH)
+        self.assertNotIn("exec $Container test -s $RequiredFile", HEALTH)
+        check = SUPERVISOR[SUPERVISOR.index("function Test-ContainerFile {"):SUPERVISOR.index("function Test-RuntimeHealthy {")]
+        self.assertIn("-ceq '[\"/dockerlocal-rs\"]'", check)
+        self.assertIn("/dockerlocal-rs --secret-present $Path", check)
+        self.assertIn("exec $Container test -s $Path", check)
+
     def test_a_missing_or_stopped_container_is_still_unhealthy(self):
         self.assertIn("if (-not [bool]$State.Running) {", HEALTH)
         self.assertIn("catch {\n            return $false", HEALTH)

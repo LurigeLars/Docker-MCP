@@ -19,6 +19,7 @@ use std::{
     time::Instant,
 };
 
+use axum::serve::ListenerExt;
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, tool::ToolCallContext, wrapper::{Json, Parameters}},
@@ -735,7 +736,10 @@ async fn serve_http(server: DockerLocal) -> Result<(), Box<dyn std::error::Error
     let config = StreamableHttpServerConfig::default().with_allowed_hosts(ALLOWED_HOSTS);
     let service = StreamableHttpService::new(move || Ok(server.clone()), Arc::new(LocalSessionManager::default()), config);
     let router = axum::Router::new().nest_service("/mcp", service);
-    let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
+    // Replies are several small SSE writes; with Nagle each waits for the peer's delayed ACK.
+    let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?.tap_io(|tcp| {
+        let _ = tcp.set_nodelay(true);
+    });
     axum::serve(listener, router).with_graceful_shutdown(terminated()).await?;
     Ok(())
 }
@@ -745,6 +749,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(code) = secrets::run(&args) {
         std::process::exit(code);
+    }
+    if args == ["--check-proxy"] {
+        std::process::exit(i32::from(!docker::proxy_ready()));
     }
     let server = DockerLocal::new();
     let usage = server.usage.clone();

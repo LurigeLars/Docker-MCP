@@ -109,6 +109,16 @@ fn parse_json(body: Vec<u8>) -> Result<Value, String> {
     serde_json::from_slice(&body).map_err(|e| format!("Invalid Docker API JSON: {e}"))
 }
 
+/// Maintenance readiness: the proxy answers the audit inventory route. Looks only at the start of
+/// the body, because a large inventory is cut at MAX_OUTPUT and would not parse.
+pub fn proxy_ready() -> bool {
+    proxy_ready_at(&API)
+}
+
+fn proxy_ready_at(base: &str) -> bool {
+    request_at(base, "GET", "/images/json?all=0&manifests=1", 3).is_ok_and(|body| body.first() == Some(&b'['))
+}
+
 pub async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
@@ -149,6 +159,27 @@ mod tests {
         assert_eq!(qs(r#"{"dangling":["true"]}"#), "%7B%22dangling%22%3A%5B%22true%22%5D%7D");
         assert_eq!(qs("ghcr.io/a/b:1@sha256:bb"), "ghcr.io%2Fa%2Fb%3A1%40sha256%3Abb");
         assert_eq!(qs("a b~c"), "a+b~c");
+    }
+
+    #[test]
+    fn proxy_readiness_needs_a_list_answer() {
+        use std::io::{Read, Write};
+        let answer = |status: &'static str, body: &'static str| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.read(&mut [0u8; 2048]);
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            });
+            let ready = proxy_ready_at(&base);
+            server.join().unwrap();
+            ready
+        };
+        assert!(answer("200 OK", "[]"));
+        assert!(!answer("200 OK", "{}"));
+        assert!(!answer("403 Forbidden", "[]"));
+        assert!(!proxy_ready_at("http://127.0.0.1:1"));
     }
 
     /// One request against a fake proxy: method, target, empty body, no chunked encoding.

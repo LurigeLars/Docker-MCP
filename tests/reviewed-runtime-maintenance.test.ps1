@@ -99,4 +99,38 @@ if ((Invoke-Fixture).output -cne 'REVIEWED_RUNTIME_ALREADY_CURRENT' -or $script:
 $script:SameImage = $false
 $script:ApplyExit = 124
 if ((Invoke-Fixture).exit_code -ne 124) { throw 'Apply timeout was not preserved.' }
+# In-container checks: both images, and never "absent" without an explicit answer.
+$Ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root 'maintain-reviewed-runtime.ps1'), [ref]$null, [ref]$null)
+foreach ($Name in @('Test-RustBackend','Test-RuntimeSecret','Test-BackendProxy')) {
+    $Definition = $Ast.Find({param($Node) $Node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $Node.Name -eq $Name},$true)
+    if ($null -eq $Definition) { throw 'Expected in-container check missing.' }
+    . ([scriptblock]::Create($Definition.Extent.Text))
+}
+$script:Entrypoint = ''; $script:ExecExit = 0; $script:ExecArgs = ''
+function docker {
+    if ($args[0] -ceq 'inspect') { $global:LASTEXITCODE = 0; return $script:Entrypoint }
+    if ($args[0] -cne 'exec') { throw 'Unexpected docker call.' }
+    $script:ExecArgs = $args -join ' '
+    $global:LASTEXITCODE = $script:ExecExit
+}
+foreach ($Case in @(
+    @{Entry='["python","/app/server.py"]'; Secret='exec c sh -c *test -s*exit 10*sh /p'; Proxy='exec dockerlocal-mcp-http python -c *'},
+    @{Entry='["/dockerlocal-rs"]'; Secret='exec c /dockerlocal-rs --secret-present /p'; Proxy='exec dockerlocal-mcp-http /dockerlocal-rs --check-proxy'})) {
+    $script:Entrypoint = $Case.Entry
+    $script:ExecExit = 0
+    if ((Test-RuntimeSecret 'c' '/p') -ne $true -or $script:ExecArgs -cnotlike $Case.Secret) { throw 'Present secret not detected.' }
+    if ((Test-BackendProxy) -ne $true -or $script:ExecArgs -cnotlike $Case.Proxy) { throw 'Proxy check used the wrong command.' }
+    $script:ExecExit = 10
+    if ((Test-RuntimeSecret 'c' '/p') -ne $false) { throw 'Absent secret not detected.' }
+    $script:ExecExit = 1
+    if ((Test-BackendProxy) -ne $false) { throw 'Failed proxy check accepted.' }
+    foreach ($Code in @(1,2,4,11,125,126,127)) {
+        $script:ExecExit = $Code; $Refused = $false
+        try { $null = Test-RuntimeSecret 'c' '/p' } catch { $Refused = $true }
+        if (-not $Refused) { throw "Unknown secret state (exit $Code) was read as an answer." }
+    }
+}
+Remove-Item Function:\docker
+# The mock's last exit code would otherwise become this script's own.
+$global:LASTEXITCODE = 0
 Write-Output 'REVIEWED_RUNTIME_GATE_FIXTURES_OK'
