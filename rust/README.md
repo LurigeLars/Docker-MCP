@@ -18,7 +18,8 @@ Response times are set by the Docker API and do not change.
 | 4. Writes through the proxy | `image_pull`, `container_restart`, `image_prune_dangling`, `cleanup_superseded_images`, `cleanup_stale_mcp_containers`, `compose_redeploy` | Ported. Unit tests pin every validation rule and the exact proxy targets `urllib` builds (all accepted by `proxy.allowed`); a fake-proxy test checks POSTs carry no body and no chunked encoding. Live parity only on rejected inputs and one re-pull of a present tag; nothing is restarted, pruned, cleaned or redeployed |
 | 5. Docker Scout | `scout_quickview`, `scout_cves`, `scout_full_scan`, `scout_recommendations`, `scout_sbom`, `scout_compare` | Ported. The static `docker-scout` (same pinned 1.30.0 digest as the Python image) and CA roots ship in the `FROM scratch` image (276 MB, almost all Scout). Hub credentials are read only from the tmpfs files and passed only to the subprocess; one scan at a time; optional per-job cache; merged stdout/stderr; timeout. Unit tests cover argument building, credential handling, output merging, errors and timeout; live parity runs real SBOM indexing on both servers. `scout_full_scan` queues a host job and is never run by the parity script |
 | 6a. Tool-usage statistics | `tool_usage` | Ported. `usage.rs` keeps tool_usage.py's SQLite schema, buckets, codes, 30-day retention and report; `call_tool` times every call (rmcp has no middleware). Parity: identical reports after the same call sequence, and a Rust server reads the database Python wrote. Undecodable arguments count as VALIDATION, as pydantic errors do |
-| 6b. HTTP and schemas | streamable HTTP transport, server instructions, `outputSchema` and `additionalProperties` parity, then the hardening tests and a side-by-side run on one stdio client | Planned |
+| 6b. HTTP, schemas, server info | streamable HTTP transport, input/output schemas, `additionalProperties`, server name | Ported. `schemas.rs` turns the schemars output into the pydantic form (no `$schema`/`$defs`/`format`, nullable `anyOf`, `additionalProperties: false`) and adds the same output schemas per return type; unknown arguments are rejected before the tool runs. HTTP uses the same env variables as server.py on `/mcp`; `http_check.py` compares both servers over HTTP. SIGTERM flushes the usage buffer (PID 1 ignores it without a handler) |
+| 6c. Hardening tests and switch | port the hardening test suite to the Rust server, run both servers side by side on one stdio client, then decide on the switch | Planned |
 
 Scout stays inside the server image: it is a static binary, so the image becomes roughly
 210 MB instead of 609 MB without a new service, without letting the socket proxy create
@@ -27,7 +28,7 @@ containers, and without moving the Hub credentials.
 ## Build and check
 
 ```powershell
-docker build -t dockerlocal-rs:batch6a rust
+docker build -t dockerlocal-rs:batch6b rust
 python rust/compare.py 3
 ```
 
@@ -41,7 +42,7 @@ its call list. It mounts the real `/control` dir and gives `/tmp` the production
 (Scout exports the image there; 64 MB made Scout fail identically on both servers).
 
 It also compares the definition of every ported tool with `server.py`'s: description,
-annotations, required arguments, defaults and enum values (32/32 equal at batch 6a, including `tool_usage`).
+annotations, required arguments, defaults and enum values (32/32 equal at batch 6b, including the full input and output schemas).
 Host state can change between the two calls of a pair (another chat starts a container,
 disk use moves): live measurements are listed in `VOLATILE`, Docker's human status text is
 ignored, and a mismatching pair is retried once and only reported if it persists.
@@ -63,6 +64,11 @@ or when the ported list and the Rust tools differ. Update `rust/` to match, then
   Python's behaviour, including Unicode `\b`/`\s` semantics.
 - Tools that return a pre-serialized JSON string in Python (no return annotation) return
   plain text only in Rust too: no `structuredContent`, no `outputSchema`.
+- `http_check.py` starts both servers in HTTP mode on 127.0.0.1-only ports and compares session,
+  tool count, an error result, Host handling, the wrong path and stop time. Known difference: server.py
+  answers a foreign Host with 400 (missing session); the Rust server rejects it with 403 because only
+  `mcp`, `dockerlocal-mcp-http`, loopback and their :8811 forms are allowed. server.py turns Host
+  checks off.
 - `tool_usage` reports come from per-server usage volumes in the parity run; `compare.py` removes
   those volumes first and compares reports with latency fields ignored.
 - Known, accepted differences: a runner `error` that is not a string is rendered as JSON

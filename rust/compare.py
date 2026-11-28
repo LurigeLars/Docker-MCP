@@ -19,7 +19,7 @@ NETWORK = "dockerlocal_default"
 API = "http://dockerlocal-socket-proxy:2375"
 SERVERS = {
     "python": "dockerlocal-mcp:local",
-    "rust": "dockerlocal-rs:batch6a",
+    "rust": "dockerlocal-rs:batch6b",
 }
 CALLS = [
     ("containers_list", {"include_stopped": True}),
@@ -73,6 +73,10 @@ CALLS = [
     ("scout_cves", {"image": "dockerlocal-socket-proxy:local", "severity": ["nope"]}),
     ("scout_quickview", {"image": "-bad"}),
     ("scout_compare", {"image": "dockerlocal-socket-proxy:local", "baseline": "../x"}),
+    # additionalProperties: false must reject unknown arguments on both servers.
+    ("container_logs", {"container": "firecrawl-rust-init-1", "bogus": 1}),
+    ("repo_status", {"repo": "docker-mcp", "extra": "x"}),
+    ("images_list", {"unexpected": True}),
 ]
 # Fields that legitimately change between two reads of the same object.
 VOLATILE = {"cpu_percent", "memory", "memory_percent", "network_rx", "network_tx", "pids",
@@ -226,6 +230,8 @@ def definition(tool: dict) -> dict:
         "annotations": {k: ann.get(k) for k in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")},
         "required": sorted(schema.get("required") or []),
         "properties": props,
+        "input_schema": schema,
+        "output_schema": tool.get("outputSchema"),
     }
 
 
