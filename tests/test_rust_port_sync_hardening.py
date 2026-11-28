@@ -18,7 +18,7 @@ class RustPortSyncTest(unittest.TestCase):
         current = port_sync.compute()
         changed = sorted(
             name
-            for kind in ("functions", "constants")
+            for kind in ("functions", "constants", "usage")
             for name in current[kind]
             if recorded[kind].get(name) != current[kind][name]
         )

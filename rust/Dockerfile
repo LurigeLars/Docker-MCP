@@ -10,13 +10,16 @@ COPY src ./src
 ARG CARGO_LOCKED=--locked
 RUN cargo test --release $CARGO_LOCKED \
     && cargo build --release $CARGO_LOCKED \
-    && cp target/release/dockerlocal-rs /dockerlocal-rs
+    && cp target/release/dockerlocal-rs /dockerlocal-rs \
+    && mkdir -m 0700 /usage && chown 65532:65532 /usage
 
 FROM scratch
 COPY --from=build --chmod=0555 /dockerlocal-rs /dockerlocal-rs
 # docker-scout is static; it needs CA roots for Docker Hub and a writable /tmp (tmpfs at runtime).
 COPY --from=scout --chmod=0555 /docker-scout /usr/local/bin/docker-scout
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+# Docker copies this ownership into a fresh usage volume on first mount.
+COPY --from=build --chown=65532:65532 /usage /var/lib/dockerlocal-tool-usage
 USER 65532:65532
 ENV DOCKER_API_URL=http://host.docker.internal:23750 \
     DOCKER_HOST=tcp://host.docker.internal:23750 \

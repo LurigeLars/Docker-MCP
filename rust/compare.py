@@ -19,7 +19,7 @@ NETWORK = "dockerlocal_default"
 API = "http://dockerlocal-socket-proxy:2375"
 SERVERS = {
     "python": "dockerlocal-mcp:local",
-    "rust": "dockerlocal-rs:batch5",
+    "rust": "dockerlocal-rs:batch6a",
 }
 CALLS = [
     ("containers_list", {"include_stopped": True}),
@@ -85,8 +85,8 @@ CONTROL_DIR = os.path.join(os.environ["LOCALAPPDATA"], "DockerLocalMCP", "contro
 
 
 class Server:
-    def __init__(self, kind: str, image: str):
-        self.name = f"dockerlocal-compare-{kind}"
+    def __init__(self, kind: str, image: str, usage_volume: str | None = None, suffix: str = ""):
+        self.name = f"dockerlocal-compare-{kind}{suffix}"
         subprocess.run(["docker", "rm", "-f", self.name], capture_output=True)
         args = [
             "docker", "run", "-i", "--rm", "--name", self.name, "--network", NETWORK,
@@ -96,6 +96,7 @@ class Server:
             "-e", f"DOCKER_API_URL={API}", "-e", f"DOCKER_HOST=tcp://{API.split('//')[1]}",
             # The real control dir, as production stdio instances mount it.
             "-v", f"{CONTROL_DIR}:/control", "-e", "DOCKERLOCAL_CONTROL_DIR=/control",
+            *(["-v", f"{usage_volume}:/var/lib/dockerlocal-tool-usage"] if usage_volume else []),
             image,
         ]
         self.started = time.perf_counter()
@@ -184,6 +185,30 @@ def text_shape(msg: dict) -> str:
         return "text"
 
 
+LATENCY_FIELDS = {"mean_ms", "p50_upper_ms", "p95_upper_ms", "max_ms"}
+USAGE_VOLATILE = {"pending_calls", "recording_errors_since_start", "dropped_calls_since_start"}
+
+
+def usage_report(server) -> dict:
+    msg = server.call("tool_usage", {"days": 1, "limit": 100})[1]
+    data = dict(payload(msg))
+    data = {k: v for k, v in data.items() if k not in USAGE_VOLATILE}
+    data["tools"] = [{k: v for k, v in t.items() if k not in LATENCY_FIELDS} for t in data.get("tools", [])]
+    return data
+
+
+def usage_diff(a: dict, b: dict) -> dict:
+    out = {}
+    for key in sorted(set(a) | set(b)):
+        if key != "tools" and a.get(key) != b.get(key):
+            out[key] = [a.get(key), b.get(key)]
+    by = lambda r: {t["tool"]: t for t in r.get("tools", [])}
+    for tool in sorted(set(by(a)) | set(by(b))):
+        if by(a).get(tool) != by(b).get(tool):
+            out[tool] = [by(a).get(tool), by(b).get(tool)]
+    return out
+
+
 def definition(tool: dict) -> dict:
     """What a client relies on: annotations and arguments (names, required, defaults, enums)."""
     schema = tool.get("inputSchema") or {}
@@ -220,7 +245,11 @@ def compare_definitions(python_tools: list, rust_tools: list) -> dict:
 
 def main() -> None:
     rounds = int(sys.argv[1]) if len(sys.argv) > 1 else 5
-    servers = {kind: Server(kind, image) for kind, image in SERVERS.items()}
+    # One usage database per server; the same calls must produce the same report.
+    volumes = {kind: f"dockerlocal-compare-usage-{kind}" for kind in SERVERS}
+    for volume in volumes.values():
+        subprocess.run(["docker", "volume", "rm", "-f", volume], capture_output=True)
+    servers = {kind: Server(kind, image, volumes[kind]) for kind, image in SERVERS.items()}
     try:
         report = {}
         lat: dict[str, dict[str, list[float]]] = {kind: {} for kind in servers}
@@ -261,6 +290,21 @@ def main() -> None:
         report["parity"] = {"paired_calls": compared, "tools_with_any_mismatch": sorted(mismatches),
                             "transient_then_equal": sorted(transient)}
         report["definitions"] = compare_definitions(tools["python"], tools["rust"])
+        usage = {kind: usage_report(server) for kind, server in servers.items()}
+        # A fresh Rust server reading the database Python wrote proves schema compatibility.
+        servers["python"].close()
+        reader = Server("rust", SERVERS["rust"], volumes["python"], suffix="-reader")
+        try:
+            cross = usage_report(reader)
+        finally:
+            reader.close()
+        report["usage"] = {
+            "reports_equal": usage["python"] == usage["rust"],
+            "rust_reads_python_database": cross == usage["python"],
+            "differences": usage_diff(usage["python"], usage["rust"]),
+            "recorded_calls": usage["python"].get("recorded_calls"),
+            "recorded_errors": usage["python"].get("recorded_errors"),
+        }
         print(json.dumps(report, indent=2))
     finally:
         for server in servers.values():
