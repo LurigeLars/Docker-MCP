@@ -58,6 +58,14 @@ class RuntimeSupervisorHealthTests(unittest.TestCase):
         self.assertIn("/dockerlocal-rs --secret-present $Path", check)
         self.assertIn("exec $Container test -s $Path", check)
 
+    def test_heartbeat_is_written_while_events_keep_arriving(self):
+        # Container healthchecks emit exec events every few seconds, so a heartbeat written
+        # only when a read times out never runs and a live supervisor is reported stale.
+        loop = SUPERVISOR[SUPERVISOR.index("while (-not $EventProcess.HasExited) {"):]
+        before_read = loop[:loop.index("$ReadTask = ")]
+        self.assertIn("([DateTime]::UtcNow - $LastHeartbeat).TotalSeconds -ge 5", before_read)
+        self.assertIn('Write-State -Status "watching"', before_read)
+
     def test_a_missing_or_stopped_container_is_still_unhealthy(self):
         self.assertIn("if (-not [bool]$State.Running) {", HEALTH)
         self.assertIn("catch {\n            return $false", HEALTH)
