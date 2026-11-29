@@ -424,7 +424,15 @@ try {
             Write-State -Status "watching"
             Write-SupervisorLog "runtime supervisor watching Docker container events."
 
+            $LastHeartbeat = [DateTime]::UtcNow
             while (-not $EventProcess.HasExited) {
+                # Healthcheck exec events can arrive more often than the 5 s read timeout below,
+                # so the heartbeat must not depend on a quiet stream.
+                if (([DateTime]::UtcNow - $LastHeartbeat).TotalSeconds -ge 5) {
+                    Write-State -Status "watching"
+                    $LastHeartbeat = [DateTime]::UtcNow
+                }
+
                 $ReadTask = $EventProcess.StandardOutput.ReadLineAsync()
 
                 while (-not $ReadTask.Wait(5000)) {
