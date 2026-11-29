@@ -8,7 +8,7 @@ import subprocess
 import time
 
 SERVERS = {
-    "python": ("dockerlocal-mcp:local", 18811),
+    "python": ("dockerlocal-py:local", 18811),
     "rust": ("dockerlocal-rs:local", 18812),
 }
 NETWORK = "dockerlocal_default"

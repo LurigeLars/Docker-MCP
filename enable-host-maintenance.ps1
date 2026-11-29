@@ -132,11 +132,8 @@ if (-not (Test-Path -LiteralPath $GatewayEnv -PathType Leaf)) {
 New-Item -ItemType Directory -Force -Path $InstallRoot, $GatewayDir | Out-Null
 
 foreach ($File in @(
-    "server.py",
     "proxy.py",
-    "Dockerfile",
     "Dockerfile.proxy",
-    "requirements.txt",
     "compose.proxy.yaml",
     "compose.public.yaml",
     "maintenance-runner.ps1",
@@ -152,7 +149,7 @@ if ($LASTEXITCODE -ne 0) { throw "Docker Desktop is not available." }
 
 Push-Location $InstallRoot
 try {
-    docker build -t dockerlocal-mcp:local .
+    docker build -t dockerlocal-mcp:local (Join-Path $PSScriptRoot "rust")
     if ($LASTEXITCODE -ne 0) { throw "DockerLocal image build failed." }
 
     docker compose -f compose.public.yaml up -d --force-recreate

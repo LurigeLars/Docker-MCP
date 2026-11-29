@@ -61,6 +61,15 @@ function Assert-ImageMatches([object]$State,[string]$ImageId) {
     $Actual = [string](& docker image inspect --platform $Platform --format '{{.Id}}' $ImageId)
     if ($LASTEXITCODE -ne 0 -or $Actual -cne [string]$Descriptor.digest) { throw 'Running platform manifest mismatch.' }
 }
+# Installed copies from before the shell-less image cannot write or find the Scout secrets in it.
+function Assert-ShelllessScripts([string]$Root) {
+    foreach ($Name in @('dockerlocal-scout-runtime.ps1','runtime-supervisor.ps1')) {
+        $Path = Join-Path $Root $Name
+        if ((Test-Path -LiteralPath $Path -PathType Leaf) -and -not (Select-String -LiteralPath $Path -SimpleMatch '/dockerlocal-rs' -Quiet)) {
+            throw "Installed $Name predates the shell-less image; reinstall it first."
+        }
+    }
+}
 function Test-RustBackend {
     $Entrypoint = [string](& docker inspect --format '{{json .Config.Entrypoint}}' dockerlocal-mcp-http 2>$null)
     return ($LASTEXITCODE -eq 0 -and $Entrypoint -ceq '["/dockerlocal-rs"]')
@@ -105,13 +114,17 @@ if ($Target -ceq 'Camofox') {
 if ($Target -ceq 'Backend') {
     $Image = 'dockerlocal-mcp'; $Container = 'dockerlocal-mcp-http'
     $Project = 'dockerlocal-public'; $Service = 'mcp'; $ComposeName = 'compose.public.yaml'
-    $Files = @('server.py','tool_usage.py','requirements.txt','Dockerfile')
-    $Dockerfile = 'Dockerfile'
+    # The Rust server: built from the checkout, so no source is copied into the runtime directory.
+    $Files = @()
+    $Dockerfile = 'rust\Dockerfile'
+    $Context = Join-Path $Source 'rust'
+    Assert-ShelllessScripts $LocalRoot
 } else {
     $Image = 'dockerlocal-socket-proxy'; $Container = 'dockerlocal-socket-proxy'
     $Project = 'dockerlocal'; $Service = 'socket-proxy'; $ComposeName = 'compose.proxy.yaml'
     $Files = @('proxy.py','Dockerfile.proxy')
     $Dockerfile = 'Dockerfile.proxy'
+    $Context = $Source
 }
 $Tag = $Image + ':local'
 $CandidateTag = $Image + ':reviewed-' + $Head.Substring(0,12)
@@ -119,7 +132,7 @@ $State = Get-RunningState $Container $Project $Service
 $Baseline = Get-LocalImageId $Tag
 Assert-ImageMatches $State $Baseline
 if ($Mode -ceq 'Stage') {
-    Invoke-CheckedDocker @('build','--no-cache','--pull','--build-arg',"SOURCE_REVISION=$Head",'-f',(Join-Path $Source $Dockerfile),'-t',$CandidateTag,$Source)
+    Invoke-CheckedDocker @('build','--no-cache','--pull','--build-arg',"SOURCE_REVISION=$Head",'-f',(Join-Path $Source $Dockerfile),'-t',$CandidateTag,$Context)
     $Candidate = Get-LocalImageId $CandidateTag
     if ((Get-CheckedSourceHead) -cne $Head -or (Get-RunningState $Container $Project $Service).Id -cne $State.Id -or (Get-LocalImageId $Tag) -cne $Baseline) { throw 'Runtime or source changed while staging.' }
     if ($Target -ceq 'Proxy') {

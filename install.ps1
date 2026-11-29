@@ -17,7 +17,7 @@ if ($LASTEXITCODE -ne 0) { throw "Docker MCP Toolkit CLI is not available." }
 New-Item -ItemType Directory -Force $InstallDir | Out-Null
 New-Item -ItemType Directory -Force $CatalogDir | Out-Null
 
-foreach ($file in @("server.py","proxy.py","Dockerfile","Dockerfile.proxy","compose.proxy.yaml","compose.proxy.toolkit.yaml","dockerlocal.yaml")) {
+foreach ($file in @("proxy.py","Dockerfile.proxy","compose.proxy.yaml","compose.proxy.toolkit.yaml","dockerlocal.yaml")) {
     Copy-Item (Join-Path $Source $file) (Join-Path $InstallDir $file) -Force
 }
 
@@ -39,7 +39,7 @@ try {
 
     if (-not $ok) { throw "Restricted Docker socket proxy did not become healthy." }
 
-    docker build -t dockerlocal-mcp:local -f Dockerfile .
+    docker build -t dockerlocal-mcp:local (Join-Path $Source "rust")
     if ($LASTEXITCODE -ne 0) { throw "DockerLocal image build failed." }
 }
 finally { Pop-Location }
