@@ -1,8 +1,7 @@
 # DockerLocal MCP – Rust port
 
-`server.py` is being ported to Rust (`rmcp` 3.11, stdio) one batch of tools at a time.
-Nothing here is wired into compose, the installers, the gateway or any client until
-every tool has passed its parity check. `server.py` stays the production server.
+The production image `dockerlocal-mcp:local` is built from this directory. `server.py` is the
+reference the port is compared with; its image is built as `dockerlocal-py:local`.
 
 Why: measured on 2026-11-25 (`research/rust-prototype/README.md`), the Python server uses
 69–93 MiB per instance and a 609 MB image; the Rust build uses 1.2–1.8 MiB and 4.5 MB.
@@ -22,7 +21,7 @@ Response times are set by the Docker API and do not change.
 | 6c. Hardening tests | Rust equivalents for every hardening test that checks server behaviour (table below) | Ported. 41 unit tests; parity unchanged (94/94 calls, 32/32 definitions) |
 | 6d. Side by side | `DOCKERLOCAL_SERVER=rust` makes `local-mcp/stdio-launcher.mjs` start `dockerlocal-rs:local` instead of `dockerlocal-mcp:local` (fixed pair, no free image string). Scout credentials reach a scratch image through `--write-secret`/`--secret-present`, limited to the two tmpfs files; `dockerlocal-scout-runtime.ps1` picks the subcommands by entrypoint. Verified with a real launcher run: credentials present, Scout quickview works, start 0.47 s (Python 1.5-1.7 s) | Ready to run |
 | 6e. Behind the gateway | `gateway_check.py` runs both servers behind the unmodified `gateway.mjs` in the reviewed gateway image, on an isolated network with a test key. `runtime-supervisor.ps1` and `maintain-reviewed-runtime.ps1` work with the shell-less image (`--secret-present`, `--check-proxy`) | Verified |
-| 6f. Switch | Build and compose must point at the Rust image (`maintain-reviewed-runtime.ps1` still builds the Python `Dockerfile`), and the installed copies of `runtime-supervisor.ps1` and `dockerlocal-scout-runtime.ps1` must be reinstalled first | Needs the owner |
+| 6f. Switch | Every script that builds `dockerlocal-mcp:local` builds `rust/`; compose, tags and clients are unchanged. Not deployed by the change itself, see "Switching production" | Prepared |
 
 Scout stays inside the server image: it is a static binary, so the image becomes roughly
 210 MB instead of 609 MB without a new service, without letting the socket proxy create
@@ -31,12 +30,13 @@ containers, and without moving the Hub credentials.
 ## Build and check
 
 ```powershell
+docker build -t dockerlocal-py:local .
 docker build -t dockerlocal-rs:local rust
 python rust/compare.py 3
 ```
 
 The image build runs `cargo test --locked`. `compare.py` starts the Python image
-(`dockerlocal-mcp:local`) and the Rust image side by side with the production stdio
+(`dockerlocal-py:local`) and the Rust image side by side with the production stdio
 hardening flags on `dockerlocal_default`, calls every listed tool on both back to back
 through the read-only socket proxy, and reports memory, startup, latency and any
 mismatch (volatile counters and the comparison containers themselves excluded).
@@ -49,6 +49,33 @@ annotations, required arguments, defaults and enum values (32/32 equal at batch 
 Host state can change between the two calls of a pair (another chat starts a container,
 disk use moves): live measurements are listed in `VOLATILE`, Docker's human status text is
 ignored, and a mismatching pair is retried once and only reported if it persists.
+
+## Switching production
+
+The image tag and `compose.public.yaml` do not change, so the existing reviewed refresh performs the
+switch: it builds the candidate, requires the non-regression CVE scan, recreates only `mcp`, restores
+the Scout secrets, checks readiness and goes back to the previous image if any step fails.
+
+1. Reinstall the host scripts: run `install-runtime-supervisor.ps1` and copy
+   `dockerlocal-scout-runtime.ps1` to `%LOCALAPPDATA%\DockerLocalMCP`. Both work with either image.
+   Until this is done the refresh refuses to start, so merging alone switches nothing.
+2. `compose_redeploy(project="dockerlocal-backend-refresh", operation="redeploy_current", services=[])`.
+3. Verify: the container entrypoint is `/dockerlocal-rs`, `dockerlocal-scout-runtime.ps1 Status` passes,
+   the supervisor reports `dockerlocal-scout-secrets` healthy, and a remote client can call a tool.
+
+New stdio sessions use the same tag and therefore also get the Rust server; running ones keep theirs.
+
+Rollback after a completed switch: tag `dockerlocal-mcp:rollback-<id>` (written by the refresh) as
+`dockerlocal-mcp:local`, run `docker compose -f compose.public.yaml up -d --no-deps --no-build
+--force-recreate mcp` in the runtime directory, then `dockerlocal-scout-runtime.ps1 Up`. Revert this
+change too, or the next refresh builds Rust again. A refresh cannot perform the rollback itself: the
+Python image has more fixable High findings, which the CVE gate rejects. Keep the rollback tag until
+the switch is trusted. Both servers read each other's usage database.
+
+Rehearsed on 2026-11-29 without touching production: reviewed build 2 min 54 s (limit 15 min), fixable
+High findings 5 to 3 with none new, and Python, Rust, Python in turn on the `mcp` service of
+`compose.public.yaml` (isolated project, same usage volume). The refresh itself cannot run from a branch
+and has not been executed.
 
 ## Behind the gateway
 

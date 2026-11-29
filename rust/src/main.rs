@@ -1,7 +1,7 @@
 //! DockerLocal MCP in Rust, ported tool by tool from server.py with parity checks.
 //! Batches 1-6: Docker API reads, host runner/control-file tools, audits,
 //! proxy writes, Scout, tool-usage statistics, schemas and the streamable HTTP transport.
-//! Not wired into any deployment yet.
+//! Built into the production image `dockerlocal-mcp:local`.
 
 mod audit;
 mod control;

@@ -273,14 +273,11 @@ function Download-DeploymentFiles {
     }
 
     foreach ($name in @(
-        "server.py",
         "proxy.py",
-        "Dockerfile",
         "Dockerfile.proxy",
         "Dockerfile.gateway",
         "build-gateway-runtime.ps1",
         "security/vex/gateway.openvex.json",
-        "requirements.txt",
         "compose.proxy.yaml",
         "compose.public.yaml",
         "maintenance-runner.ps1",
@@ -438,7 +435,7 @@ switch ($Action) {
                 throw "DockerLocal socket proxy rebuild/recreation failed."
             }
 
-            & docker build -t dockerlocal-mcp:local .
+            & docker build --build-arg "SOURCE_REVISION=$Revision" -t dockerlocal-mcp:local "https://github.com/LurigeLars/Docker-MCP.git#${Revision}:rust"
             if ($LASTEXITCODE -ne 0) {
                 throw "DockerLocal MCP image build failed."
             }

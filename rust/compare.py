@@ -18,7 +18,7 @@ import time
 NETWORK = "dockerlocal_default"
 API = "http://dockerlocal-socket-proxy:2375"
 SERVERS = {
-    "python": "dockerlocal-mcp:local",
+    "python": "dockerlocal-py:local",
     "rust": "dockerlocal-rs:local",
 }
 CALLS = [
@@ -297,16 +297,19 @@ def main() -> None:
                             "transient_then_equal": sorted(transient)}
         report["definitions"] = compare_definitions(tools["python"], tools["rust"])
         usage = {kind: usage_report(server) for kind, server in servers.items()}
-        # A fresh Rust server reading the database Python wrote proves schema compatibility.
-        servers["python"].close()
-        reader = Server("rust", SERVERS["rust"], volumes["python"], suffix="-reader")
-        try:
-            cross = usage_report(reader)
-        finally:
-            reader.close()
+        # A fresh server reading the other one's database proves the switch and its rollback keep the statistics.
+        cross = {}
+        for kind, other in (("rust", "python"), ("python", "rust")):
+            servers[other].close()
+            reader = Server(kind, SERVERS[kind], volumes[other], suffix="-reader")
+            try:
+                cross[kind] = usage_report(reader)
+            finally:
+                reader.close()
         report["usage"] = {
             "reports_equal": usage["python"] == usage["rust"],
-            "rust_reads_python_database": cross == usage["python"],
+            "rust_reads_python_database": cross["rust"] == usage["python"],
+            "python_reads_rust_database": cross["python"] == usage["rust"],
             "differences": usage_diff(usage["python"], usage["rust"]),
             "recorded_calls": usage["python"].get("recorded_calls"),
             "recorded_errors": usage["python"].get("recorded_errors"),

@@ -101,11 +101,28 @@ $script:ApplyExit = 124
 if ((Invoke-Fixture).exit_code -ne 124) { throw 'Apply timeout was not preserved.' }
 # In-container checks: both images, and never "absent" without an explicit answer.
 $Ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root 'maintain-reviewed-runtime.ps1'), [ref]$null, [ref]$null)
-foreach ($Name in @('Test-RustBackend','Test-RuntimeSecret','Test-BackendProxy')) {
+foreach ($Name in @('Assert-ShelllessScripts','Test-RustBackend','Test-RuntimeSecret','Test-BackendProxy')) {
     $Definition = $Ast.Find({param($Node) $Node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $Node.Name -eq $Name},$true)
     if ($null -eq $Definition) { throw 'Expected in-container check missing.' }
     . ([scriptblock]::Create($Definition.Extent.Text))
 }
+# The switch is refused while an installed host script predates the shell-less image.
+$Fixture = Join-Path ([IO.Path]::GetTempPath()) ('shellless-' + [guid]::NewGuid().ToString('N'))
+$null = New-Item -ItemType Directory -Path $Fixture
+try {
+    Assert-ShelllessScripts $Fixture
+    foreach ($Name in @('dockerlocal-scout-runtime.ps1','runtime-supervisor.ps1')) {
+        Copy-Item -LiteralPath (Join-Path $Root $Name) -Destination (Join-Path $Fixture $Name)
+    }
+    Assert-ShelllessScripts $Fixture
+    foreach ($Name in @('dockerlocal-scout-runtime.ps1','runtime-supervisor.ps1')) {
+        Set-Content -LiteralPath (Join-Path $Fixture $Name) -Value '# old copy'
+        $Refused = $false
+        try { Assert-ShelllessScripts $Fixture } catch { $Refused = $_.Exception.Message -like "*$Name*" }
+        if (-not $Refused) { throw 'Outdated installed script accepted.' }
+        Copy-Item -LiteralPath (Join-Path $Root $Name) -Destination (Join-Path $Fixture $Name) -Force
+    }
+} finally { Remove-Item -LiteralPath $Fixture -Recurse -Force }
 $script:Entrypoint = ''; $script:ExecExit = 0; $script:ExecArgs = ''
 function docker {
     if ($args[0] -ceq 'inspect') { $global:LASTEXITCODE = 0; return $script:Entrypoint }

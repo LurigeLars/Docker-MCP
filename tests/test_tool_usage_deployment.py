@@ -5,9 +5,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class ToolUsageDeployment(unittest.TestCase):
-    def test_refresh_copies_metrics_module_and_keeps_existing_config(self):
+    def test_refresh_keeps_existing_config_and_can_roll_back(self):
         script = (ROOT / "refresh-public-runtime.ps1").read_text()
-        self.assertIn("'server.py','tool_usage.py'", script)
         self.assertIn("function Add-UsageState", script)
         self.assertIn("Unrecognized installed tool allowlist", script)
         self.assertIn("Conflicting existing metrics mount", script)
