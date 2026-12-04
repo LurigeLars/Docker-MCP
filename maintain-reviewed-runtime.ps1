@@ -92,6 +92,49 @@ function Invoke-CheckedDocker([string[]]$Arguments) {
     & docker @Arguments
     if ($LASTEXITCODE -ne 0) { throw 'Fixed Docker maintenance command failed.' }
 }
+# The previous image is a temporary rollback only. After all live readiness
+# checks pass, release its exact rollback/review aliases if no container uses
+# the image. Never remove the live tag, other repositories or migration data.
+function Release-CompletedDockerLocalImage {
+    param(
+        [ValidateSet('dockerlocal-mcp','dockerlocal-socket-proxy')][string]$Image,
+        [string]$Baseline,
+        [string]$Rollback
+    )
+    $PreviousExit = $global:LASTEXITCODE
+    $PSNativeCommandUseErrorActionPreference = $false
+    try {
+        if ($Baseline -cnotmatch '^sha256:[a-f0-9]{64}$' -or
+            $Rollback -cne ($Image + ':rollback-' + $Baseline.Substring(7,12))) {
+            Write-Warning 'Unexpected rollback identity; no cleanup performed.'
+            return
+        }
+        $Raw = [string](& docker image inspect --format '{{json .RepoTags}}' $Baseline 2>$null)
+        if ($LASTEXITCODE -ne 0 -or -not $Raw) { Write-Warning 'Previous image tags unavailable; no cleanup performed.'; return }
+        $Refs = @($Raw | ConvertFrom-Json)
+        if ($Rollback -cnotin $Refs -or ($Image + ':local') -cin $Refs) {
+            Write-Warning 'Previous image tag state changed; no cleanup performed.'
+            return
+        }
+        $Pattern = '^' + [regex]::Escape($Image) + ':reviewed(?:-[a-f0-9]{12})?$'
+        $RetiredRefs = @($Refs | Where-Object { $_ -ceq $Rollback -or $_ -cmatch $Pattern })
+        foreach ($Ref in $RetiredRefs) {
+            $Actual = [string](& docker image inspect --format '{{.Id}}' $Ref 2>$null)
+            if ($LASTEXITCODE -ne 0 -or $Actual -cne $Baseline) { Write-Warning 'Retired image tag changed; cleanup stopped.'; return }
+            $Users = @(& docker ps -a --filter "ancestor=$Baseline" --format '{{.ID}}' 2>$null)
+            if ($LASTEXITCODE -ne 0 -or @($Users | Where-Object { $_ }).Count -gt 0) {
+                Write-Warning 'Previous image is in use or usage is unverified; cleanup stopped.'
+                return
+            }
+            & docker image rm --no-prune $Ref 2>$null | Out-Null
+            if ($LASTEXITCODE -ne 0) { Write-Warning 'Previous image tag could not be released; cleanup stopped.'; return }
+        }
+        Write-Output 'DOCKERLOCAL_TEMPORARY_ROLLBACK_RELEASED'
+    } catch {
+        Write-Warning 'Previous image cleanup could not be verified; healthy deployment retained.'
+    } finally { $global:LASTEXITCODE = $PreviousExit }
+}
+
 $Head = Get-CheckedSourceHead
 if ($Target -ceq 'Camofox') {
     $State = Get-RunningState 'firecrawl-camofox-research-1' 'firecrawl' 'camofox-research'
@@ -227,4 +270,5 @@ try {
     } catch { throw 'DockerLocal promotion and rollback failed; inspect the fixed target locally.' }
     throw 'DockerLocal promotion refused or failed; previous runtime retained or restored.'
 }
+Release-CompletedDockerLocalImage -Image $Image -Baseline $Baseline -Rollback $Rollback
 Write-Output 'REVIEWED_RUNTIME_APPLY_OK'
