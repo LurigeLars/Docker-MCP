@@ -101,7 +101,7 @@ $script:ApplyExit = 124
 if ((Invoke-Fixture).exit_code -ne 124) { throw 'Apply timeout was not preserved.' }
 # In-container checks: both images, and never "absent" without an explicit answer.
 $Ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root 'maintain-reviewed-runtime.ps1'), [ref]$null, [ref]$null)
-foreach ($Name in @('Assert-ShelllessScripts','Test-RustBackend','Test-RuntimeSecret','Test-BackendProxy')) {
+foreach ($Name in @('Assert-ShelllessScripts','Test-RustBackend','Test-RuntimeSecret','Test-BackendProxy','Release-CompletedDockerLocalImage')) {
     $Definition = $Ast.Find({param($Node) $Node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $Node.Name -eq $Name},$true)
     if ($null -eq $Definition) { throw 'Expected in-container check missing.' }
     . ([scriptblock]::Create($Definition.Extent.Text))
@@ -147,6 +147,50 @@ foreach ($Case in @(
         if (-not $Refused) { throw "Unknown secret state (exit $Code) was read as an answer." }
     }
 }
+Remove-Item Function:\docker
+# Completed promotion cleanup must be exact and refuse used/unknown/changed images.
+$script:OldImage = 'sha256:' + ('a' * 64)
+$script:RollbackTag = 'dockerlocal-mcp:rollback-' + ('a' * 12)
+$script:OldReviewTag = 'dockerlocal-mcp:reviewed-' + ('b' * 12)
+$script:Refs = @($script:RollbackTag,$script:OldReviewTag,'unrelated:keep')
+$script:Removed = @()
+$script:InUse = $false
+$script:InventoryFails = $false
+$script:Changed = $false
+function docker {
+    $global:LASTEXITCODE = 0
+    if ($args[0] -ceq 'image' -and $args[1] -ceq 'inspect') {
+        if ($args -contains '{{json .RepoTags}}') { return (ConvertTo-Json -InputObject $script:Refs -Compress) }
+        if ($script:Changed) { return ('sha256:' + ('c' * 64)) }
+        return $script:OldImage
+    }
+    if ($args[0] -ceq 'ps') {
+        if ($script:InventoryFails) { $global:LASTEXITCODE=1; return }
+        if ($script:InUse) { return 'fixture-container' }
+        return
+    }
+    if ($args[0] -ceq 'image' -and $args[1] -ceq 'rm') {
+        if ($args.Count -ne 4 -or $args[2] -cne '--no-prune' -or $args[-1] -cnotin @($script:RollbackTag,$script:OldReviewTag)) { throw 'Unexpected cleanup target or flags.' }
+        $script:Removed += $args[-1]
+        return
+    }
+    throw 'Unexpected cleanup command.'
+}
+$script:InUse=$true
+Release-CompletedDockerLocalImage -Image dockerlocal-mcp -Baseline $script:OldImage -Rollback $script:RollbackTag
+$script:InUse=$false
+$script:InventoryFails=$true
+Release-CompletedDockerLocalImage -Image dockerlocal-mcp -Baseline $script:OldImage -Rollback $script:RollbackTag
+$script:InventoryFails=$false
+$script:Changed=$true
+Release-CompletedDockerLocalImage -Image dockerlocal-mcp -Baseline $script:OldImage -Rollback $script:RollbackTag
+$script:Changed=$false
+$script:Refs += 'dockerlocal-mcp:local'
+Release-CompletedDockerLocalImage -Image dockerlocal-mcp -Baseline $script:OldImage -Rollback $script:RollbackTag
+$script:Refs = @($script:RollbackTag,$script:OldReviewTag,'unrelated:keep')
+if ($script:Removed.Count -ne 0) { throw 'Protected or unverified image was deleted.' }
+Release-CompletedDockerLocalImage -Image dockerlocal-mcp -Baseline $script:OldImage -Rollback $script:RollbackTag
+if ($script:Removed.Count -ne 2 -or $script:RollbackTag -cnotin $script:Removed -or $script:OldReviewTag -cnotin $script:Removed) { throw 'Completed rollback and retired review aliases were not released.' }
 Remove-Item Function:\docker
 # The mock's last exit code would otherwise become this script's own.
 $global:LASTEXITCODE = 0
