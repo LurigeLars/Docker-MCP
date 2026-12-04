@@ -65,12 +65,13 @@ the Scout secrets, checks readiness and goes back to the previous image if any s
 
 New stdio sessions use the same tag and therefore also get the Rust server; running ones keep theirs.
 
-Rollback after a completed switch: tag `dockerlocal-mcp:rollback-<id>` (written by the refresh) as
-`dockerlocal-mcp:local`, run `docker compose -f compose.public.yaml up -d --no-deps --no-build
---force-recreate mcp` in the runtime directory, then `dockerlocal-scout-runtime.ps1 Up`. Revert this
-change too, or the next refresh builds Rust again. A refresh cannot perform the rollback itself: the
-Python image has more fixable High findings, which the CVE gate rejects. Keep the rollback tag until
-the switch is trusted. Both servers read each other's usage database.
+The refresh retains an exact prior image only while applying and verifying a promotion. On success,
+it releases the transaction rollback tag and retired review aliases when no running or stopped
+container uses the image. If older stdio sessions still use it, it is retained for explicit local cleanup
+once those sessions end. Failed promotion preserves or restores the previous runtime. For recovery
+following a completed switch without a retained image, rebuild the reviewed previous Git revision
+and apply the existing security checks; do not bypass the CVE gate. Both servers read each other's
+usage database.
 
 Rehearsed on 2026-11-29 without touching production: reviewed build 2 min 54 s (limit 15 min), fixable
 High findings 5 to 3 with none new, and Python, Rust, Python in turn on the `mcp` service of
