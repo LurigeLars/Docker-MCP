@@ -135,6 +135,23 @@ function Release-CompletedDockerLocalImage {
     } finally { $global:LASTEXITCODE = $PreviousExit }
 }
 
+function Release-PromotedDockerLocalAlias {
+    param([ValidateSet('dockerlocal-mcp','dockerlocal-socket-proxy')][string]$Image,[string]$CandidateTag,[string]$Candidate)
+    $PreviousExit=$global:LASTEXITCODE
+    $PSNativeCommandUseErrorActionPreference=$false
+    try {
+        if ($Candidate -cnotmatch '^sha256:[a-f0-9]{64}$' -or
+            $CandidateTag -cnotmatch ('^'+[regex]::Escape($Image)+':reviewed-[a-f0-9]{12}$')) { throw 'Unexpected candidate alias.' }
+        if ((Get-LocalImageId ($Image+':local')) -cne $Candidate -or (Get-LocalImageId $CandidateTag) -cne $Candidate) { throw 'Candidate alias changed.' }
+        $Users=@(& docker ps -a --format '{{.Image}}' 2>$null)
+        if ($LASTEXITCODE -ne 0 -or @($Users | Where-Object { $_ -cin @($CandidateTag,"docker.io/library/$CandidateTag","library/$CandidateTag") }).Count) { throw 'Candidate alias usage not clear.' }
+        & docker image rm --no-prune $CandidateTag 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Candidate alias release failed.' }
+    } catch { Write-Warning 'Promoted candidate alias retained; cleanup not verified.' }
+    finally { $global:LASTEXITCODE=$PreviousExit }
+}
+
+
 $Head = Get-CheckedSourceHead
 if ($Target -ceq 'Camofox') {
     $State = Get-RunningState 'firecrawl-camofox-research-1' 'firecrawl' 'camofox-research'
@@ -271,4 +288,5 @@ try {
     throw 'DockerLocal promotion refused or failed; previous runtime retained or restored.'
 }
 Release-CompletedDockerLocalImage -Image $Image -Baseline $Baseline -Rollback $Rollback
+Release-PromotedDockerLocalAlias -Image $Image -CandidateTag $CandidateTag -Candidate $Candidate
 Write-Output 'REVIEWED_RUNTIME_APPLY_OK'
