@@ -20,7 +20,7 @@ from pathlib import Path
 import compare
 
 ROOT = Path(__file__).resolve().parent.parent
-GATEWAY_IMAGE = "dockerlocal-gateway:node-26.13.1-r1"
+GATEWAY_IMAGE = "dockerlocal-gateway:node-26.13.1-r2"
 SERVERS = {"python": ("dockerlocal-py:local", 18881), "rust": ("dockerlocal-rs:local", 18882)}
 DOMAIN, AUD, EMAIL = "gateway-check.cloudflareaccess.com", "gateway-check-aud", "user@example.com"
 # One tool is left out on purpose: the gateway must block it in front of either server.

@@ -4,10 +4,17 @@ $Root = Split-Path $PSScriptRoot -Parent
 $Builder = Join-Path $Root 'build-gateway-runtime.ps1'
 $Hash = (Get-FileHash -LiteralPath (Join-Path $Root 'Dockerfile.gateway')).Hash
 $Digest = 'sha256:' + ('a' * 64)
-$Tag = 'dockerlocal-gateway:node-26.13.1-r1'
+$Tag = 'dockerlocal-gateway:node-26.13.1-r2'
 # A shared mutable fixture avoids script-scope shadowing when the real builder
 # runs in a child script scope. Mimic native exit status in the caller's scope.
-$GatewayFixture = @{Exists=$false;RejectScan=$false;WrongHash=$false;Builds=0;Scans=0;Tags=0}
+$SourceRevision = 'e' * 40
+$GatewayFixture = @{Exists=$false;RejectScan=$false;WrongHash=$false;WrongRevision=$false;Dirty=$false;Builds=0;Scans=0;Tags=0;Releases=0}
+function git {
+    Set-Variable -Name LASTEXITCODE -Value 0 -Scope 1
+    if ($args -contains 'status') { if ($GatewayFixture.Dirty) { return ' M Dockerfile.gateway' }; return }
+    if ($args -contains 'rev-parse') { return $SourceRevision }
+    throw 'Unexpected Git command.'
+}
 function docker {
     Set-Variable -Name LASTEXITCODE -Value 0 -Scope 1
     if ($args[0] -eq 'image' -and $args[1] -eq 'ls') {
@@ -18,13 +25,18 @@ function docker {
         $GatewayFixture.Builds++
         $Files = @(Get-ChildItem -LiteralPath $args[-1] -Force)
         if ($Files.Count -ne 1 -or $Files[0].Name -cne 'Dockerfile' -or
-            ($args -notcontains "GATEWAY_DOCKERFILE_SHA256=$Hash")) {
+            ($args -notcontains "GATEWAY_DOCKERFILE_SHA256=$Hash") -or
+            ($args -notcontains "org.opencontainers.image.revision=$SourceRevision")) {
             throw 'Unexpected build context or identity.'
         }
         return
     }
     if ($args[0] -eq 'image' -and $args[1] -eq 'inspect') {
         if ($args[3] -ceq '{{.Id}}') { return $Digest }
+        if ($args[3] -ceq '{{index .Config.Labels "org.opencontainers.image.revision"}}') {
+            if ($GatewayFixture.WrongRevision) { return 'unknown' }
+            return $SourceRevision
+        }
         if ($GatewayFixture.WrongHash) { return ('b' * 64) }
         return $Hash
     }
@@ -44,6 +56,10 @@ function docker {
         $GatewayFixture.Exists = $true
         return
     }
+    if ($args[0] -ceq 'image' -and $args[1] -ceq 'rm') {
+        if (-not $GatewayFixture.Exists -or $args.Count -ne 4 -or $args[2] -cne '--no-prune' -or $args[3] -cnotmatch '^dockerlocal-gateway:reviewed-[a-f0-9]{32}$') { throw 'Unsafe temporary gateway tag cleanup.' }
+        $GatewayFixture.Releases++; return
+    }
     throw 'Unexpected Docker command.'
 }
 function Assert-Blocked([string]$Expected) {
@@ -57,13 +73,19 @@ function Assert-Blocked([string]$Expected) {
     if (-not $Blocked) { throw "Gateway build did not reject fixture: $Expected" }
     if ($GatewayFixture.Tags -ne $Before) { throw 'Rejected gateway candidate mutated the live tag.' }
 }
+$GatewayFixture.Dirty=$true
+Assert-Blocked '*requires a clean source checkout*'
+$GatewayFixture.Dirty=$false
+$GatewayFixture.WrongRevision=$true
+Assert-Blocked '*source revision missing or invalid*'
+$GatewayFixture.WrongRevision=$false
 $GatewayFixture.RejectScan = $true
 Assert-Blocked '*did not pass Scout*'
 $GatewayFixture.RejectScan = $false
 & $Builder | Out-Null
-if (-not $GatewayFixture.Exists -or $GatewayFixture.Tags -ne 1 -or $GatewayFixture.Builds -ne 2 -or $GatewayFixture.Scans -ne 2) { throw 'Reviewed gateway build failed fixture.' }
+if (-not $GatewayFixture.Exists -or $GatewayFixture.Tags -ne 1 -or $GatewayFixture.Builds -ne 3 -or $GatewayFixture.Scans -ne 2 -or $GatewayFixture.Releases -ne 1) { throw 'Reviewed gateway build failed fixture.' }
 & $Builder | Out-Null
-if ($GatewayFixture.Tags -ne 1 -or $GatewayFixture.Builds -ne 2 -or $GatewayFixture.Scans -ne 3) { throw 'Existing versioned tag was replaced.' }
+if ($GatewayFixture.Tags -ne 1 -or $GatewayFixture.Builds -ne 3 -or $GatewayFixture.Scans -ne 3 -or $GatewayFixture.Releases -ne 1) { throw 'Existing versioned tag was replaced.' }
 $GatewayFixture.WrongHash = $true
 Assert-Blocked '*advance the revision tag*'
 # Test the production readiness function without Docker or actual sleeping.
