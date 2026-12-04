@@ -101,7 +101,7 @@ $script:ApplyExit = 124
 if ((Invoke-Fixture).exit_code -ne 124) { throw 'Apply timeout was not preserved.' }
 # In-container checks: both images, and never "absent" without an explicit answer.
 $Ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root 'maintain-reviewed-runtime.ps1'), [ref]$null, [ref]$null)
-foreach ($Name in @('Assert-ShelllessScripts','Test-RustBackend','Test-RuntimeSecret','Test-BackendProxy','Release-CompletedDockerLocalImage')) {
+foreach ($Name in @('Assert-ShelllessScripts','Test-RustBackend','Test-RuntimeSecret','Test-BackendProxy','Release-CompletedDockerLocalImage','Release-PromotedDockerLocalAlias')) {
     $Definition = $Ast.Find({param($Node) $Node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $Node.Name -eq $Name},$true)
     if ($null -eq $Definition) { throw 'Expected in-container check missing.' }
     . ([scriptblock]::Create($Definition.Extent.Text))
@@ -191,6 +191,32 @@ $script:Refs = @($script:RollbackTag,$script:OldReviewTag,'unrelated:keep')
 if ($script:Removed.Count -ne 0) { throw 'Protected or unverified image was deleted.' }
 Release-CompletedDockerLocalImage -Image dockerlocal-mcp -Baseline $script:OldImage -Rollback $script:RollbackTag
 if ($script:Removed.Count -ne 2 -or $script:RollbackTag -cnotin $script:Removed -or $script:OldReviewTag -cnotin $script:Removed) { throw 'Completed rollback and retired review aliases were not released.' }
+Remove-Item Function:\docker
+$script:Promoted='sha256:'+('c'*64)
+$script:Review='dockerlocal-mcp:reviewed-'+('d'*12)
+$script:ReviewId=$script:Promoted
+$script:Users=@()
+$script:Released=0
+function Get-LocalImageId([string]$Ref) {
+    if ($Ref -ceq 'dockerlocal-mcp:local') { return $script:Promoted }
+    if ($Ref -ceq $script:Review) { return $script:ReviewId }
+    throw 'Unexpected image ref.'
+}
+function docker {
+    $global:LASTEXITCODE=0
+    if ($args[0] -ceq 'ps') { return $script:Users }
+    if (($args -join ' ') -cne "image rm --no-prune $script:Review") { throw 'Unexpected alias removal.' }
+    $script:Released++
+}
+$script:ReviewId='sha256:'+('e'*64)
+Release-PromotedDockerLocalAlias dockerlocal-mcp $script:Review $script:Promoted
+$script:ReviewId=$script:Promoted
+$script:Users=@($script:Review)
+Release-PromotedDockerLocalAlias dockerlocal-mcp $script:Review $script:Promoted
+if ($script:Released -ne 0) { throw 'Changed or referenced alias removed.' }
+$script:Users=@('dockerlocal-mcp:local')
+Release-PromotedDockerLocalAlias dockerlocal-mcp $script:Review $script:Promoted
+if ($script:Released -ne 1) { throw 'Promoted alias not released.' }
 Remove-Item Function:\docker
 # The mock's last exit code would otherwise become this script's own.
 $global:LASTEXITCODE = 0
