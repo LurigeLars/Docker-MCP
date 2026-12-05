@@ -9,6 +9,8 @@ on:
       - "compose.public.yaml"
       - "public/gateway/**"
       - "tests/test_*_hardening.py"
+      - "tool_usage.py"
+      - "rust/port_sync.*"
       - ".github/workflows/powershell-syntax.yml"
   pull_request:
     branches: [main]
@@ -40,7 +42,7 @@ jobs:
         run: |
           if [ "$EVENT" != pull_request ]; then echo run=true >> "$GITHUB_OUTPUT"; exit 0; fi
           # The PR merge commit: HEAD^1 is the base, so this diff is exactly the PR's changes.
-          if git diff --quiet HEAD^1 HEAD -- ':(glob)**/*.ps1' ':(glob)server.py' ':(glob)compose.public.yaml' ':(glob)public/gateway/**' ':(glob)tests/test_*_hardening.py' ':(glob).github/workflows/powershell-syntax.yml'; then
+          if git diff --quiet HEAD^1 HEAD -- ':(glob)**/*.ps1' ':(glob)server.py' ':(glob)compose.public.yaml' ':(glob)public/gateway/**' ':(glob)tests/test_*_hardening.py' ':(glob)tool_usage.py' ':(glob)rust/port_sync.*' ':(glob).github/workflows/powershell-syntax.yml'; then
             echo run=false >> "$GITHUB_OUTPUT"
           else
             echo run=true >> "$GITHUB_OUTPUT"

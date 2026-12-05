@@ -35,6 +35,7 @@ jobs:
         language:
           - actions
           - python
+          - rust
           - javascript-typescript
 
     steps:

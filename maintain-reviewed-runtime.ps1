@@ -61,10 +61,97 @@ function Assert-ImageMatches([object]$State,[string]$ImageId) {
     $Actual = [string](& docker image inspect --platform $Platform --format '{{.Id}}' $ImageId)
     if ($LASTEXITCODE -ne 0 -or $Actual -cne [string]$Descriptor.digest) { throw 'Running platform manifest mismatch.' }
 }
+# Installed copies from before the shell-less image cannot write or find the Scout secrets in it.
+function Assert-ShelllessScripts([string]$Root) {
+    foreach ($Name in @('dockerlocal-scout-runtime.ps1','runtime-supervisor.ps1')) {
+        $Path = Join-Path $Root $Name
+        if ((Test-Path -LiteralPath $Path -PathType Leaf) -and -not (Select-String -LiteralPath $Path -SimpleMatch '/dockerlocal-rs' -Quiet)) {
+            throw "Installed $Name predates the shell-less image; reinstall it first."
+        }
+    }
+}
+function Test-RustBackend {
+    $Entrypoint = [string](& docker inspect --format '{{json .Config.Entrypoint}}' dockerlocal-mcp-http 2>$null)
+    return ($LASTEXITCODE -eq 0 -and $Entrypoint -ceq '["/dockerlocal-rs"]')
+}
+# Present (0) or absent (10) only on an explicit answer from inside the container. docker exec exits
+# 1 for a missing container and 126/127 for a missing command; reading those as "no secret" would
+# recreate the container and lose it.
+function Test-RuntimeSecret([string]$Container,[string]$Path) {
+    if (Test-RustBackend) { & docker exec $Container /dockerlocal-rs --secret-present $Path 2>$null | Out-Null }
+    else { & docker exec $Container sh -c 'test -s "$1"; case $? in 0) exit 0;; 1) exit 10;; *) exit 11;; esac' sh $Path 2>$null | Out-Null }
+    if ($LASTEXITCODE -notin @(0,10)) { throw 'Runtime Scout secret state unknown.' }
+    return ($LASTEXITCODE -eq 0)
+}
+function Test-BackendProxy {
+    if (Test-RustBackend) { & docker exec dockerlocal-mcp-http /dockerlocal-rs --check-proxy 2>$null | Out-Null }
+    else { & docker exec dockerlocal-mcp-http python -c 'import json,urllib.request; assert isinstance(json.load(urllib.request.urlopen("http://dockerlocal-socket-proxy:2375/images/json?all=0&manifests=1",timeout=3)),list)' 2>$null | Out-Null }
+    return ($LASTEXITCODE -eq 0)
+}
 function Invoke-CheckedDocker([string[]]$Arguments) {
     & docker @Arguments
     if ($LASTEXITCODE -ne 0) { throw 'Fixed Docker maintenance command failed.' }
 }
+# The previous image is a temporary rollback only. After all live readiness
+# checks pass, release its exact rollback/review aliases if no container uses
+# the image. Never remove the live tag, other repositories or migration data.
+function Release-CompletedDockerLocalImage {
+    param(
+        [ValidateSet('dockerlocal-mcp','dockerlocal-socket-proxy')][string]$Image,
+        [string]$Baseline,
+        [string]$Rollback
+    )
+    $PreviousExit = $global:LASTEXITCODE
+    $PSNativeCommandUseErrorActionPreference = $false
+    try {
+        if ($Baseline -cnotmatch '^sha256:[a-f0-9]{64}$' -or
+            $Rollback -cne ($Image + ':rollback-' + $Baseline.Substring(7,12))) {
+            Write-Warning 'Unexpected rollback identity; no cleanup performed.'
+            return
+        }
+        $Raw = [string](& docker image inspect --format '{{json .RepoTags}}' $Baseline 2>$null)
+        if ($LASTEXITCODE -ne 0 -or -not $Raw) { Write-Warning 'Previous image tags unavailable; no cleanup performed.'; return }
+        $Refs = @($Raw | ConvertFrom-Json)
+        if ($Rollback -cnotin $Refs -or ($Image + ':local') -cin $Refs) {
+            Write-Warning 'Previous image tag state changed; no cleanup performed.'
+            return
+        }
+        $Pattern = '^' + [regex]::Escape($Image) + ':reviewed(?:-[a-f0-9]{12})?$'
+        $RetiredRefs = @($Refs | Where-Object { $_ -ceq $Rollback -or $_ -cmatch $Pattern })
+        foreach ($Ref in $RetiredRefs) {
+            $Actual = [string](& docker image inspect --format '{{.Id}}' $Ref 2>$null)
+            if ($LASTEXITCODE -ne 0 -or $Actual -cne $Baseline) { Write-Warning 'Retired image tag changed; cleanup stopped.'; return }
+            $Users = @(& docker ps -a --filter "ancestor=$Baseline" --format '{{.ID}}' 2>$null)
+            if ($LASTEXITCODE -ne 0 -or @($Users | Where-Object { $_ }).Count -gt 0) {
+                Write-Warning 'Previous image is in use or usage is unverified; cleanup stopped.'
+                return
+            }
+            & docker image rm --no-prune $Ref 2>$null | Out-Null
+            if ($LASTEXITCODE -ne 0) { Write-Warning 'Previous image tag could not be released; cleanup stopped.'; return }
+        }
+        Write-Output 'DOCKERLOCAL_TEMPORARY_ROLLBACK_RELEASED'
+    } catch {
+        Write-Warning 'Previous image cleanup could not be verified; healthy deployment retained.'
+    } finally { $global:LASTEXITCODE = $PreviousExit }
+}
+
+function Release-PromotedDockerLocalAlias {
+    param([ValidateSet('dockerlocal-mcp','dockerlocal-socket-proxy')][string]$Image,[string]$CandidateTag,[string]$Candidate)
+    $PreviousExit=$global:LASTEXITCODE
+    $PSNativeCommandUseErrorActionPreference=$false
+    try {
+        if ($Candidate -cnotmatch '^sha256:[a-f0-9]{64}$' -or
+            $CandidateTag -cnotmatch ('^'+[regex]::Escape($Image)+':reviewed-[a-f0-9]{12}$')) { throw 'Unexpected candidate alias.' }
+        if ((Get-LocalImageId ($Image+':local')) -cne $Candidate -or (Get-LocalImageId $CandidateTag) -cne $Candidate) { throw 'Candidate alias changed.' }
+        $Users=@(& docker ps -a --format '{{.Image}}' 2>$null)
+        if ($LASTEXITCODE -ne 0 -or @($Users | Where-Object { $_ -cin @($CandidateTag,"docker.io/library/$CandidateTag","library/$CandidateTag") }).Count) { throw 'Candidate alias usage not clear.' }
+        & docker image rm --no-prune $CandidateTag 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Candidate alias release failed.' }
+    } catch { Write-Warning 'Promoted candidate alias retained; cleanup not verified.' }
+    finally { $global:LASTEXITCODE=$PreviousExit }
+}
+
+
 $Head = Get-CheckedSourceHead
 if ($Target -ceq 'Camofox') {
     $State = Get-RunningState 'firecrawl-camofox-research-1' 'firecrawl' 'camofox-research'
@@ -87,13 +174,17 @@ if ($Target -ceq 'Camofox') {
 if ($Target -ceq 'Backend') {
     $Image = 'dockerlocal-mcp'; $Container = 'dockerlocal-mcp-http'
     $Project = 'dockerlocal-public'; $Service = 'mcp'; $ComposeName = 'compose.public.yaml'
-    $Files = @('server.py','tool_usage.py','requirements.txt','Dockerfile')
-    $Dockerfile = 'Dockerfile'
+    # The Rust server: built from the checkout, so no source is copied into the runtime directory.
+    $Files = @()
+    $Dockerfile = 'rust\Dockerfile'
+    $Context = Join-Path $Source 'rust'
+    Assert-ShelllessScripts $LocalRoot
 } else {
     $Image = 'dockerlocal-socket-proxy'; $Container = 'dockerlocal-socket-proxy'
     $Project = 'dockerlocal'; $Service = 'socket-proxy'; $ComposeName = 'compose.proxy.yaml'
     $Files = @('proxy.py','Dockerfile.proxy')
     $Dockerfile = 'Dockerfile.proxy'
+    $Context = $Source
 }
 $Tag = $Image + ':local'
 $CandidateTag = $Image + ':reviewed-' + $Head.Substring(0,12)
@@ -101,7 +192,7 @@ $State = Get-RunningState $Container $Project $Service
 $Baseline = Get-LocalImageId $Tag
 Assert-ImageMatches $State $Baseline
 if ($Mode -ceq 'Stage') {
-    Invoke-CheckedDocker @('build','--no-cache','--pull','--build-arg',"SOURCE_REVISION=$Head",'-f',(Join-Path $Source $Dockerfile),'-t',$CandidateTag,$Source)
+    Invoke-CheckedDocker @('build','--no-cache','--pull','--build-arg',"SOURCE_REVISION=$Head",'-f',(Join-Path $Source $Dockerfile),'-t',$CandidateTag,$Context)
     $Candidate = Get-LocalImageId $CandidateTag
     if ((Get-CheckedSourceHead) -cne $Head -or (Get-RunningState $Container $Project $Service).Id -cne $State.Id -or (Get-LocalImageId $Tag) -cne $Baseline) { throw 'Runtime or source changed while staging.' }
     if ($Target -ceq 'Proxy') {
@@ -134,8 +225,7 @@ $Configured = @($SecretNames | Where-Object { Test-Path -LiteralPath (Join-Path 
 if ($Configured -notin @(0,2)) { throw 'Scout DPAPI configuration incomplete.' }
 if ($Target -ceq 'Backend' -and $Configured -eq 0) {
     foreach ($Name in $SecretNames) {
-        & docker exec $Container test -s "/run/dockerlocal-secrets/$Name" 2>$null
-        if ($LASTEXITCODE -eq 0) { throw 'Runtime Scout secret has no DPAPI restore source.' }
+        if (Test-RuntimeSecret $Container "/run/dockerlocal-secrets/$Name") { throw 'Runtime Scout secret has no DPAPI restore source.' }
     }
 }
 $Hydrator = Join-Path $LocalRoot 'dockerlocal-scout-runtime.ps1'
@@ -161,12 +251,13 @@ function Confirm-Ready([string]$Expected) {
     if ($Target -ceq 'Backend' -and $Configured -eq 2) {
         & $Hydrator -Action Hydrate -Container 'dockerlocal-mcp-http'
         if (-not $?) { throw 'Scout secret rehydration failed.' }
-        foreach ($Name in $SecretNames) { Invoke-CheckedDocker @('exec',$Container,'test','-s',"/run/dockerlocal-secrets/$Name") }
+        foreach ($Name in $SecretNames) {
+            if (-not (Test-RuntimeSecret $Container "/run/dockerlocal-secrets/$Name")) { throw 'Scout secret not materialized.' }
+        }
     }
     $Ready = $false
     for ($Attempt=0; $Attempt -lt 30; $Attempt++) {
-        & docker exec dockerlocal-mcp-http python -c 'import json,urllib.request; assert isinstance(json.load(urllib.request.urlopen("http://dockerlocal-socket-proxy:2375/images/json?all=0&manifests=1",timeout=3)),list)' 2>$null | Out-Null
-        $ProxyOk = $LASTEXITCODE -eq 0
+        $ProxyOk = Test-BackendProxy
         & docker exec dockerlocal-gateway node -e 'fetch("http://mcp:8811/mcp",{method:"POST",headers:{"Content-Type":"application/json","Accept":"application/json, text/event-stream"},body:JSON.stringify({jsonrpc:"2.0",id:1,method:"initialize",params:{protocolVersion:"2025-03-26",capabilities:{},clientInfo:{name:"maintenance",version:"1"}}}),signal:AbortSignal.timeout(3000)}).then(async r=>{const id=r.headers.get("mcp-session-id");await r.body?.cancel();if(id)await fetch("http://mcp:8811/mcp",{method:"DELETE",headers:{"Mcp-Session-Id":id},signal:AbortSignal.timeout(2000)}).catch(()=>{});process.exit(r.ok?0:1)}).catch(()=>process.exit(1))' 2>$null | Out-Null
         if ($ProxyOk -and $LASTEXITCODE -eq 0) { $Ready=$true; break }
         Start-Sleep -Seconds 2
@@ -196,4 +287,6 @@ try {
     } catch { throw 'DockerLocal promotion and rollback failed; inspect the fixed target locally.' }
     throw 'DockerLocal promotion refused or failed; previous runtime retained or restored.'
 }
+Release-CompletedDockerLocalImage -Image $Image -Baseline $Baseline -Rollback $Rollback
+Release-PromotedDockerLocalAlias -Image $Image -CandidateTag $CandidateTag -Candidate $Candidate
 Write-Output 'REVIEWED_RUNTIME_APPLY_OK'

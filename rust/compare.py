@@ -18,8 +18,8 @@ import time
 NETWORK = "dockerlocal_default"
 API = "http://dockerlocal-socket-proxy:2375"
 SERVERS = {
-    "python": "dockerlocal-mcp:local",
-    "rust": "dockerlocal-rs:batch4",
+    "python": "dockerlocal-py:local",
+    "rust": "dockerlocal-rs:local",
 }
 CALLS = [
     ("containers_list", {"include_stopped": True}),
@@ -65,28 +65,42 @@ CALLS = [
     ("container_restart", {"container": "../x"}),
     ("image_pull", {"image": "-bad"}),
     ("image_pull", {"image": "node:26.13.1-alpine"}),
+    # Batch 5 Scout: local indexing of a small image plus rejected inputs. scout_full_scan
+    # queues a real host job and is never called here.
+    ("scout_sbom", {"image": "dockerlocal-socket-proxy:local"}),
+    ("scout_sbom", {"image": "dockerlocal-socket-proxy:local", "package_type": "apk"}),
+    ("scout_sbom", {"image": "dockerlocal-socket-proxy:local", "package_type": "a b"}),
+    ("scout_cves", {"image": "dockerlocal-socket-proxy:local", "severity": ["nope"]}),
+    ("scout_quickview", {"image": "-bad"}),
+    ("scout_compare", {"image": "dockerlocal-socket-proxy:local", "baseline": "../x"}),
+    # additionalProperties: false must reject unknown arguments on both servers.
+    ("container_logs", {"container": "firecrawl-rust-init-1", "bogus": 1}),
+    ("repo_status", {"repo": "docker-mcp", "extra": "x"}),
+    ("images_list", {"unexpected": True}),
 ]
 # Fields that legitimately change between two reads of the same object.
 VOLATILE = {"cpu_percent", "memory", "memory_percent", "network_rx", "network_tx", "pids",
             "age_seconds", "updated_unix", "measured_unix", "created_unix",
             "available_bytes", "used_bytes", "used_percent", "timestamp_unix"}
 # Docker's human status text ("Up 5 minutes") changes between calls; runner status values do not.
-DOCKER_STATUS = re.compile(r"^(Up|Exited|Created|Restarting|Paused|Removing|Dead)")
+DOCKER_STATUS = re.compile(r"(?:Up|Exited|Created|Restarting|Paused|Removing|Dead)(?= |$)")
+SCOUT_LOG_TIME = re.compile(r'"time":"[^"]*"')
 CONTROL_DIR = os.path.join(os.environ["LOCALAPPDATA"], "DockerLocalMCP", "control")
 
 
 class Server:
-    def __init__(self, kind: str, image: str):
-        self.name = f"dockerlocal-compare-{kind}"
+    def __init__(self, kind: str, image: str, usage_volume: str | None = None, suffix: str = ""):
+        self.name = f"dockerlocal-compare-{kind}{suffix}"
         subprocess.run(["docker", "rm", "-f", self.name], capture_output=True)
         args = [
             "docker", "run", "-i", "--rm", "--name", self.name, "--network", NETWORK,
             "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--pids-limit", "128", "--memory", "4g",
-            "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m,uid=65532,gid=65532,mode=1777",
+            "--tmpfs", "/tmp:rw,nosuid,nodev,size=3g,uid=65532,gid=65532,mode=1777",
             "-e", f"DOCKER_API_URL={API}", "-e", f"DOCKER_HOST=tcp://{API.split('//')[1]}",
             # The real control dir, as production stdio instances mount it.
             "-v", f"{CONTROL_DIR}:/control", "-e", "DOCKERLOCAL_CONTROL_DIR=/control",
+            *(["-v", f"{usage_volume}:/var/lib/dockerlocal-tool-usage"] if usage_volume else []),
             image,
         ]
         self.started = time.perf_counter()
@@ -156,6 +170,9 @@ def strip(value):
     if isinstance(value, dict):
         return {k: strip(v) for k, v in value.items()
                 if k not in VOLATILE and not (k == "status" and DOCKER_STATUS.match(str(v)))}
+    if isinstance(value, str):
+        # Scout's JSON log lines carry their own wall-clock "time" field.
+        return SCOUT_LOG_TIME.sub('"time":""', value)
     if isinstance(value, list):
         # The comparison containers see themselves; Docker orders equal timestamps arbitrarily.
         rows = [strip(v) for v in value if "dockerlocal-compare-" not in json.dumps(v)]
@@ -170,6 +187,30 @@ def text_shape(msg: dict) -> str:
         return type(json.loads(content[0].get("text", "null"))).__name__
     except ValueError:
         return "text"
+
+
+LATENCY_FIELDS = {"mean_ms", "p50_upper_ms", "p95_upper_ms", "max_ms"}
+USAGE_VOLATILE = {"pending_calls", "recording_errors_since_start", "dropped_calls_since_start"}
+
+
+def usage_report(server) -> dict:
+    msg = server.call("tool_usage", {"days": 1, "limit": 100})[1]
+    data = dict(payload(msg))
+    data = {k: v for k, v in data.items() if k not in USAGE_VOLATILE}
+    data["tools"] = [{k: v for k, v in t.items() if k not in LATENCY_FIELDS} for t in data.get("tools", [])]
+    return data
+
+
+def usage_diff(a: dict, b: dict) -> dict:
+    out = {}
+    for key in sorted(set(a) | set(b)):
+        if key != "tools" and a.get(key) != b.get(key):
+            out[key] = [a.get(key), b.get(key)]
+    by = lambda r: {t["tool"]: t for t in r.get("tools", [])}
+    for tool in sorted(set(by(a)) | set(by(b))):
+        if by(a).get(tool) != by(b).get(tool):
+            out[tool] = [by(a).get(tool), by(b).get(tool)]
+    return out
 
 
 def definition(tool: dict) -> dict:
@@ -189,6 +230,8 @@ def definition(tool: dict) -> dict:
         "annotations": {k: ann.get(k) for k in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")},
         "required": sorted(schema.get("required") or []),
         "properties": props,
+        "input_schema": schema,
+        "output_schema": tool.get("outputSchema"),
     }
 
 
@@ -208,7 +251,11 @@ def compare_definitions(python_tools: list, rust_tools: list) -> dict:
 
 def main() -> None:
     rounds = int(sys.argv[1]) if len(sys.argv) > 1 else 5
-    servers = {kind: Server(kind, image) for kind, image in SERVERS.items()}
+    # One usage database per server; the same calls must produce the same report.
+    volumes = {kind: f"dockerlocal-compare-usage-{kind}" for kind in SERVERS}
+    for volume in volumes.values():
+        subprocess.run(["docker", "volume", "rm", "-f", volume], capture_output=True)
+    servers = {kind: Server(kind, image, volumes[kind]) for kind, image in SERVERS.items()}
     try:
         report = {}
         lat: dict[str, dict[str, list[float]]] = {kind: {} for kind in servers}
@@ -249,6 +296,24 @@ def main() -> None:
         report["parity"] = {"paired_calls": compared, "tools_with_any_mismatch": sorted(mismatches),
                             "transient_then_equal": sorted(transient)}
         report["definitions"] = compare_definitions(tools["python"], tools["rust"])
+        usage = {kind: usage_report(server) for kind, server in servers.items()}
+        # A fresh server reading the other one's database proves the switch and its rollback keep the statistics.
+        cross = {}
+        for kind, other in (("rust", "python"), ("python", "rust")):
+            servers[other].close()
+            reader = Server(kind, SERVERS[kind], volumes[other], suffix="-reader")
+            try:
+                cross[kind] = usage_report(reader)
+            finally:
+                reader.close()
+        report["usage"] = {
+            "reports_equal": usage["python"] == usage["rust"],
+            "rust_reads_python_database": cross["rust"] == usage["python"],
+            "python_reads_rust_database": cross["python"] == usage["rust"],
+            "differences": usage_diff(usage["python"], usage["rust"]),
+            "recorded_calls": usage["python"].get("recorded_calls"),
+            "recorded_errors": usage["python"].get("recorded_errors"),
+        }
         print(json.dumps(report, indent=2))
     finally:
         for server in servers.values():

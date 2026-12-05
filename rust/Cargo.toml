@@ -3,17 +3,19 @@ name = "dockerlocal-rs"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "DockerLocal MCP server in Rust, ported from server.py tool by tool with parity checks. Not deployed yet."
+description = "DockerLocal MCP server in Rust, ported from server.py tool by tool with parity checks."
 
 [dependencies]
-rmcp = { version = "=3.11.0", default-features = false, features = ["server", "macros", "transport-io"] }
-tokio = { version = "1", features = ["rt", "macros", "io-std"] }
+rmcp = { version = "=3.11.0", default-features = false, features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
+tokio = { version = "1", features = ["rt", "macros", "io-std", "net", "signal"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 schemars = "1"
 ureq = { version = "3", default-features = false }
 regex = "1"
 uuid = { version = "1", features = ["v4"] }
+rusqlite = { version = "0.41", default-features = false, features = ["bundled"] }
 
 [profile.release]
 opt-level = "s"

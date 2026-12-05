@@ -99,4 +99,125 @@ if ((Invoke-Fixture).output -cne 'REVIEWED_RUNTIME_ALREADY_CURRENT' -or $script:
 $script:SameImage = $false
 $script:ApplyExit = 124
 if ((Invoke-Fixture).exit_code -ne 124) { throw 'Apply timeout was not preserved.' }
+# In-container checks: both images, and never "absent" without an explicit answer.
+$Ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root 'maintain-reviewed-runtime.ps1'), [ref]$null, [ref]$null)
+foreach ($Name in @('Assert-ShelllessScripts','Test-RustBackend','Test-RuntimeSecret','Test-BackendProxy','Release-CompletedDockerLocalImage','Release-PromotedDockerLocalAlias')) {
+    $Definition = $Ast.Find({param($Node) $Node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $Node.Name -eq $Name},$true)
+    if ($null -eq $Definition) { throw 'Expected in-container check missing.' }
+    . ([scriptblock]::Create($Definition.Extent.Text))
+}
+# The switch is refused while an installed host script predates the shell-less image.
+$Fixture = Join-Path ([IO.Path]::GetTempPath()) ('shellless-' + [guid]::NewGuid().ToString('N'))
+$null = New-Item -ItemType Directory -Path $Fixture
+try {
+    Assert-ShelllessScripts $Fixture
+    foreach ($Name in @('dockerlocal-scout-runtime.ps1','runtime-supervisor.ps1')) {
+        Copy-Item -LiteralPath (Join-Path $Root $Name) -Destination (Join-Path $Fixture $Name)
+    }
+    Assert-ShelllessScripts $Fixture
+    foreach ($Name in @('dockerlocal-scout-runtime.ps1','runtime-supervisor.ps1')) {
+        Set-Content -LiteralPath (Join-Path $Fixture $Name) -Value '# old copy'
+        $Refused = $false
+        try { Assert-ShelllessScripts $Fixture } catch { $Refused = $_.Exception.Message -like "*$Name*" }
+        if (-not $Refused) { throw 'Outdated installed script accepted.' }
+        Copy-Item -LiteralPath (Join-Path $Root $Name) -Destination (Join-Path $Fixture $Name) -Force
+    }
+} finally { Remove-Item -LiteralPath $Fixture -Recurse -Force }
+$script:Entrypoint = ''; $script:ExecExit = 0; $script:ExecArgs = ''
+function docker {
+    if ($args[0] -ceq 'inspect') { $global:LASTEXITCODE = 0; return $script:Entrypoint }
+    if ($args[0] -cne 'exec') { throw 'Unexpected docker call.' }
+    $script:ExecArgs = $args -join ' '
+    $global:LASTEXITCODE = $script:ExecExit
+}
+foreach ($Case in @(
+    @{Entry='["python","/app/server.py"]'; Secret='exec c sh -c *test -s*exit 10*sh /p'; Proxy='exec dockerlocal-mcp-http python -c *'},
+    @{Entry='["/dockerlocal-rs"]'; Secret='exec c /dockerlocal-rs --secret-present /p'; Proxy='exec dockerlocal-mcp-http /dockerlocal-rs --check-proxy'})) {
+    $script:Entrypoint = $Case.Entry
+    $script:ExecExit = 0
+    if ((Test-RuntimeSecret 'c' '/p') -ne $true -or $script:ExecArgs -cnotlike $Case.Secret) { throw 'Present secret not detected.' }
+    if ((Test-BackendProxy) -ne $true -or $script:ExecArgs -cnotlike $Case.Proxy) { throw 'Proxy check used the wrong command.' }
+    $script:ExecExit = 10
+    if ((Test-RuntimeSecret 'c' '/p') -ne $false) { throw 'Absent secret not detected.' }
+    $script:ExecExit = 1
+    if ((Test-BackendProxy) -ne $false) { throw 'Failed proxy check accepted.' }
+    foreach ($Code in @(1,2,4,11,125,126,127)) {
+        $script:ExecExit = $Code; $Refused = $false
+        try { $null = Test-RuntimeSecret 'c' '/p' } catch { $Refused = $true }
+        if (-not $Refused) { throw "Unknown secret state (exit $Code) was read as an answer." }
+    }
+}
+Remove-Item Function:\docker
+# Completed promotion cleanup must be exact and refuse used/unknown/changed images.
+$script:OldImage = 'sha256:' + ('a' * 64)
+$script:RollbackTag = 'dockerlocal-mcp:rollback-' + ('a' * 12)
+$script:OldReviewTag = 'dockerlocal-mcp:reviewed-' + ('b' * 12)
+$script:Refs = @($script:RollbackTag,$script:OldReviewTag,'unrelated:keep')
+$script:Removed = @()
+$script:InUse = $false
+$script:InventoryFails = $false
+$script:Changed = $false
+function docker {
+    $global:LASTEXITCODE = 0
+    if ($args[0] -ceq 'image' -and $args[1] -ceq 'inspect') {
+        if ($args -contains '{{json .RepoTags}}') { return (ConvertTo-Json -InputObject $script:Refs -Compress) }
+        if ($script:Changed) { return ('sha256:' + ('c' * 64)) }
+        return $script:OldImage
+    }
+    if ($args[0] -ceq 'ps') {
+        if ($script:InventoryFails) { $global:LASTEXITCODE=1; return }
+        if ($script:InUse) { return 'fixture-container' }
+        return
+    }
+    if ($args[0] -ceq 'image' -and $args[1] -ceq 'rm') {
+        if ($args.Count -ne 4 -or $args[2] -cne '--no-prune' -or $args[-1] -cnotin @($script:RollbackTag,$script:OldReviewTag)) { throw 'Unexpected cleanup target or flags.' }
+        $script:Removed += $args[-1]
+        return
+    }
+    throw 'Unexpected cleanup command.'
+}
+$script:InUse=$true
+Release-CompletedDockerLocalImage -Image dockerlocal-mcp -Baseline $script:OldImage -Rollback $script:RollbackTag
+$script:InUse=$false
+$script:InventoryFails=$true
+Release-CompletedDockerLocalImage -Image dockerlocal-mcp -Baseline $script:OldImage -Rollback $script:RollbackTag
+$script:InventoryFails=$false
+$script:Changed=$true
+Release-CompletedDockerLocalImage -Image dockerlocal-mcp -Baseline $script:OldImage -Rollback $script:RollbackTag
+$script:Changed=$false
+$script:Refs += 'dockerlocal-mcp:local'
+Release-CompletedDockerLocalImage -Image dockerlocal-mcp -Baseline $script:OldImage -Rollback $script:RollbackTag
+$script:Refs = @($script:RollbackTag,$script:OldReviewTag,'unrelated:keep')
+if ($script:Removed.Count -ne 0) { throw 'Protected or unverified image was deleted.' }
+Release-CompletedDockerLocalImage -Image dockerlocal-mcp -Baseline $script:OldImage -Rollback $script:RollbackTag
+if ($script:Removed.Count -ne 2 -or $script:RollbackTag -cnotin $script:Removed -or $script:OldReviewTag -cnotin $script:Removed) { throw 'Completed rollback and retired review aliases were not released.' }
+Remove-Item Function:\docker
+$script:Promoted='sha256:'+('c'*64)
+$script:Review='dockerlocal-mcp:reviewed-'+('d'*12)
+$script:ReviewId=$script:Promoted
+$script:Users=@()
+$script:Released=0
+function Get-LocalImageId([string]$Ref) {
+    if ($Ref -ceq 'dockerlocal-mcp:local') { return $script:Promoted }
+    if ($Ref -ceq $script:Review) { return $script:ReviewId }
+    throw 'Unexpected image ref.'
+}
+function docker {
+    $global:LASTEXITCODE=0
+    if ($args[0] -ceq 'ps') { return $script:Users }
+    if (($args -join ' ') -cne "image rm --no-prune $script:Review") { throw 'Unexpected alias removal.' }
+    $script:Released++
+}
+$script:ReviewId='sha256:'+('e'*64)
+Release-PromotedDockerLocalAlias dockerlocal-mcp $script:Review $script:Promoted
+$script:ReviewId=$script:Promoted
+$script:Users=@($script:Review)
+Release-PromotedDockerLocalAlias dockerlocal-mcp $script:Review $script:Promoted
+if ($script:Released -ne 0) { throw 'Changed or referenced alias removed.' }
+$script:Users=@('dockerlocal-mcp:local')
+Release-PromotedDockerLocalAlias dockerlocal-mcp $script:Review $script:Promoted
+if ($script:Released -ne 1) { throw 'Promoted alias not released.' }
+Remove-Item Function:\docker
+# The mock's last exit code would otherwise become this script's own.
+$global:LASTEXITCODE = 0
 Write-Output 'REVIEWED_RUNTIME_GATE_FIXTURES_OK'

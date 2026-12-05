@@ -36,12 +36,19 @@ if ($ComposeText -notmatch '(?m)^name:\s*dockerlocal-public\s*$' -or
     $ComposeText -notmatch '(?m)^\s+image:\s*dockerlocal-mcp:local\s*$') {
     throw 'Refusing: installed Compose file is not the reviewed DockerLocal public stack.'
 }
-$CopyPaths = @('server.py','tool_usage.py','requirements.txt','Dockerfile',
-               'public\gateway\gateway.mjs','maintenance-runner.ps1')
+$CopyPaths = @('public\gateway\gateway.mjs','maintenance-runner.ps1')
 foreach ($Relative in $CopyPaths) {
     $Full = Join-Path $Source $Relative
     if (-not (Test-Path -LiteralPath $Full -PathType Leaf)) {
         throw "Refusing: missing reviewed source $Relative."
+    }
+}
+# Installed copies from before the shell-less image cannot write or find the Scout secrets in it.
+foreach ($Name in @('dockerlocal-scout-runtime.ps1','runtime-supervisor.ps1')) {
+    $Installed = Join-Path $env:LOCALAPPDATA "DockerLocalMCP\$Name"
+    if ((Test-Path -LiteralPath $Installed -PathType Leaf) -and
+        -not (Select-String -LiteralPath $Installed -SimpleMatch '/dockerlocal-rs' -Quiet)) {
+        throw "Refusing: installed $Name predates the shell-less image; reinstall it first."
     }
 }
 $ServerText = [IO.File]::ReadAllText((Join-Path $Source 'server.py'))
@@ -134,7 +141,7 @@ $ChangedCompose = $false
 $RestartAttempted = $false
 Push-Location $Target
 try {
-    & docker.exe build --build-arg "SOURCE_REVISION=$Head" -t dockerlocal-mcp:local .
+    & docker.exe build --build-arg "SOURCE_REVISION=$Head" -t dockerlocal-mcp:local (Join-Path $Source 'rust')
     if ($LASTEXITCODE -ne 0) { throw 'Docker image build failed; no stack restart attempted.' }
     if ((Get-FileHash -LiteralPath $ComposePath -Algorithm SHA256).Hash -ne $ComposeHashBefore -or
         (Get-FileHash -LiteralPath $EnvPath -Algorithm SHA256).Hash -ne $GatewayEnvHashBefore) {

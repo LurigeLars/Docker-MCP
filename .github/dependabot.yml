@@ -40,6 +40,27 @@ updates:
         patterns: ["*"]
         update-types: ["minor", "patch"]
 
+  # The production server image is built from /rust.
+  - package-ecosystem: "cargo"
+    directory: "/rust"
+    multi-ecosystem-group: weekly-dependencies
+    patterns: ["*"]
+    groups:
+      security-minor-patch:
+        applies-to: "security-updates"
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: "docker"
+    directory: "/rust"
+    multi-ecosystem-group: weekly-dependencies
+    patterns: ["*"]
+    groups:
+      security-minor-patch:
+        applies-to: "security-updates"
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+
   # Signal-only reviewed candidates for the shared MCP edge. Keep this separate
   # from runtime Dockerfile updates so an edge-watch PR never bundles a deployable
   # base-image change from the repository root.

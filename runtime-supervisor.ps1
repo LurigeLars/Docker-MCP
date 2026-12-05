@@ -164,6 +164,19 @@ function Wait-Docker {
     }
 }
 
+# The Rust image is FROM scratch: no test command. Its binary checks the two Scout files itself.
+function Test-ContainerFile {
+    param([Parameter(Mandatory)][string]$Container, [Parameter(Mandatory)][string]$Path)
+
+    $Entrypoint = [string](& $Docker inspect --format "{{json .Config.Entrypoint}}" $Container 2>$null)
+    if ($LASTEXITCODE -eq 0 -and $Entrypoint -ceq '["/dockerlocal-rs"]') {
+        & $Docker exec $Container /dockerlocal-rs --secret-present $Path 2>$null
+    } else {
+        & $Docker exec $Container test -s $Path 2>$null
+    }
+    return ($LASTEXITCODE -eq 0)
+}
+
 function Test-RuntimeHealthy {
     param([Parameter(Mandatory)]$Runtime)
 
@@ -201,8 +214,7 @@ function Test-RuntimeHealthy {
             }
 
             foreach ($RequiredFile in @($Check.required_files | ForEach-Object { [string]$_ })) {
-                & $Docker exec $Container test -s $RequiredFile 2>$null
-                if ($LASTEXITCODE -ne 0) {
+                if (-not (Test-ContainerFile -Container $Container -Path $RequiredFile)) {
                     return $false
                 }
             }
@@ -412,7 +424,15 @@ try {
             Write-State -Status "watching"
             Write-SupervisorLog "runtime supervisor watching Docker container events."
 
+            $LastHeartbeat = [DateTime]::UtcNow
             while (-not $EventProcess.HasExited) {
+                # Healthcheck exec events can arrive more often than the 5 s read timeout below,
+                # so the heartbeat must not depend on a quiet stream.
+                if (([DateTime]::UtcNow - $LastHeartbeat).TotalSeconds -ge 5) {
+                    Write-State -Status "watching"
+                    $LastHeartbeat = [DateTime]::UtcNow
+                }
+
                 $ReadTask = $EventProcess.StandardOutput.ReadLineAsync()
 
                 while (-not $ReadTask.Wait(5000)) {

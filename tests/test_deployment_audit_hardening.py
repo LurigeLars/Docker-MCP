@@ -258,7 +258,7 @@ class DeploymentAuditComposeDriftTests(unittest.TestCase):
     def test_dockerlocal_build_uses_reviewed_source_head(self):
         from pathlib import Path
         root = Path(__file__).resolve().parents[1]
-        dockerfile = (root / "Dockerfile").read_text()
+        dockerfile = (root / "rust" / "Dockerfile").read_text()
         refresh = (root / "refresh-public-runtime.ps1").read_text()
         self.assertIn('ARG SOURCE_REVISION=unknown', dockerfile)
         self.assertIn('org.opencontainers.image.revision=', dockerfile)
