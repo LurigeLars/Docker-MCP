@@ -67,6 +67,42 @@ class ContainerInspectSecurityTests(unittest.TestCase):
 
         self.assertEqual(result["configured_user"], "")
 
+    def test_recorded_image_identity_is_validated_without_exposing_other_labels(self):
+        digest = "sha256:" + ("c" * 64)
+        revision = "d" * 40
+        raw = {
+            "Image": "sha256:" + ("b" * 64),
+            "ImageManifestDescriptor": {
+                "digest": digest,
+                "annotations": {"hidden": "secret-annotation"},
+            },
+            "Config": {
+                "Image": "example:latest",
+                "Labels": {
+                    "org.opencontainers.image.revision": revision,
+                    "unrelated": "secret-label",
+                },
+            },
+        }
+        with unittest.mock.patch.object(server, "_json", return_value=raw):
+            result = server.container_inspect("example")
+        self.assertEqual(result["image_manifest_digest"], digest)
+        self.assertEqual(result["recorded_image_revision"], revision)
+        self.assertNotIn("secret-", str(result))
+
+        raw["ImageManifestDescriptor"]["digest"] = "invalid-secret"
+        raw["Config"]["Labels"]["org.opencontainers.image.revision"] = "invalid-secret"
+        with unittest.mock.patch.object(server, "_json", return_value=raw):
+            result = server.container_inspect("example")
+        self.assertIsNone(result["image_manifest_digest"])
+        self.assertIsNone(result["recorded_image_revision"])
+        self.assertNotIn("invalid-secret", str(result))
+
+        with unittest.mock.patch.object(server, "_json", return_value={"Config": {}}):
+            result = server.container_inspect("example")
+        self.assertIsNone(result["image_manifest_digest"])
+        self.assertIsNone(result["recorded_image_revision"])
+
 
 if __name__ == "__main__":
     unittest.main()
