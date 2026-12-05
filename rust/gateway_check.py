@@ -143,6 +143,7 @@ def wait_ready(client: Client) -> None:
             if client.initialize()[0] == 200:
                 return
         except (OSError, http.client.HTTPException):
+            # Gateway not listening yet; retry until the deadline below.
             pass
         time.sleep(0.2)
     raise RuntimeError("gateway did not become ready")

@@ -57,6 +57,7 @@ def start(kind: str) -> None:
 def check(kind: str) -> dict:
     _, port = SERVERS[kind]
     out = {}
+    status, sid = None, None
     for _ in range(50):
         try:
             status, sid, data = request(port, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
@@ -65,6 +66,7 @@ def check(kind: str) -> dict:
             if status == 200:
                 break
         except (OSError, ValueError):
+            # Server not ready yet; retry, the last status is reported below.
             pass
         time.sleep(0.2)
     out["initialize_status"] = status
