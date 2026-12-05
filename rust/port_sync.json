@@ -49,7 +49,7 @@
     "cleanup_superseded_images": "a816d2e7ea0b2691be1c546656cf44bd5167d86e16524ed4fe179b9aa810d572",
     "compose_redeploy": "a8276bea9f0b509930a5a7448d0e5cd5206a2ec8c9e8549e370fe23e3038e577",
     "compose_status": "4c0c7622051d58e16dc7910ebbf64d26aeaf8957712a7f352d877fb37ac1fc45",
-    "container_inspect": "8fe0ee079cfb5292cd279b9a0ce1bc95d2086f9a75ba2a9a1d33fa97e70068be",
+    "container_inspect": "ad7afbf6c45d9f0e07f426c3e513262982caba1b7e2b0003b95d56d73b6d9d6a",
     "container_logs": "8c37c461483215dfd58931b3114e3a217ca2d62945e5425d8668789790db9caa",
     "container_restart": "f1d473eec54df5ad1511100d2cf09488cd311657c2b4caa1ce53790dd81d3ad3",
     "container_stats": "4fab5eee812fc0dcb1f13d36b286adf974fcf81f49763c133116fd1cf6a42286",

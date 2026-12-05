@@ -70,9 +70,17 @@ struct ImageArg {
     image: String,
 }
 
-/// Container details without environment variables, command arguments or labels.
+/// Container details without environment variables, command arguments or raw labels.
 fn inspect_projection(raw: &Value) -> Value {
     let (state, config, host, net) = (get(raw, "State"), get(raw, "Config"), get(raw, "HostConfig"), get(raw, "NetworkSettings"));
+    let lower_hex = |s: &str, len: usize| {
+        s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    let manifest_digest = get(get(raw, "ImageManifestDescriptor"), "digest").as_str()
+        .filter(|s| s.strip_prefix("sha256:").is_some_and(|h| lower_hex(h, 64)));
+    // A container label is a recorded claim, not verified image provenance.
+    let revision = get(get(config, "Labels"), "org.opencontainers.image.revision").as_str()
+        .filter(|s| lower_hex(s, 40));
     let networks: Map<String, Value> = obj(get(net, "Networks")).iter().map(|(k, v)| {
         (k.clone(), json!({"ip_address": get(v, "IPAddress"), "gateway": get(v, "Gateway"), "aliases": get(v, "Aliases")}))
     }).collect();
@@ -84,6 +92,7 @@ fn inspect_projection(raw: &Value) -> Value {
         "id": get(raw, "Id"),
         "name": get(raw, "Name").as_str().unwrap_or("").trim_start_matches('/'),
         "image": get(config, "Image"), "image_id": get(raw, "Image"),
+        "image_manifest_digest": manifest_digest, "recorded_image_revision": revision,
         "created": get(raw, "Created"), "platform": get(raw, "Platform"),
         "configured_user": get(config, "User").as_str().unwrap_or(""),
         "restart_count": get(raw, "RestartCount"),
@@ -372,7 +381,7 @@ impl DockerLocal {
         Ok(list_result(out))
     }
 
-    #[tool(description = "Inspect one container while omitting environment variables, command arguments and labels.",
+    #[tool(description = "Inspect one container without environment variables, command arguments or raw labels; include the recorded image manifest digest and OCI revision claim when available.",
            annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     async fn container_inspect(&self, Parameters(a): Parameters<ContainerArg>) -> Result<Json<Value>, String> {
         let c = valid(&CONTAINER_REF, a.container, "Invalid container name or ID")?;
@@ -791,6 +800,28 @@ mod tests {
         let text = out.to_string();
         assert!(!text.contains("must-not-leak") && !text.contains("server.js") && !text.contains("label-secret"));
         assert_eq!(inspect_projection(&raw(json!({"Image": "redis", "User": ""})))["configured_user"], json!(""));
+    }
+
+    #[test]
+    fn inspect_exposes_only_validated_recorded_image_identity() {
+        let digest = format!("sha256:{}", "c".repeat(64));
+        let revision = "d".repeat(40);
+        let mut input = raw(json!({"Image": "example:latest",
+            "Labels": {"org.opencontainers.image.revision": revision, "unrelated": "secret-label"}}));
+        input["ImageManifestDescriptor"] = json!({"digest": digest, "annotations": {"hidden": "secret-annotation"}});
+        let out = inspect_projection(&input);
+        assert_eq!(out["image_manifest_digest"], json!(digest));
+        assert_eq!(out["recorded_image_revision"], json!(revision));
+        assert!(!out.to_string().contains("secret-"));
+        input["ImageManifestDescriptor"]["digest"] = json!("invalid-secret");
+        input["Config"]["Labels"]["org.opencontainers.image.revision"] = json!("invalid-secret");
+        let out = inspect_projection(&input);
+        assert!(out["image_manifest_digest"].is_null());
+        assert!(out["recorded_image_revision"].is_null());
+        assert!(!out.to_string().contains("invalid-secret"));
+        let missing = inspect_projection(&raw(json!({"Image": "example:latest"})));
+        assert!(missing["image_manifest_digest"].is_null());
+        assert!(missing["recorded_image_revision"].is_null());
     }
 
     #[test]

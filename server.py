@@ -358,7 +358,7 @@ def containers_list(include_stopped: bool = True) -> list[dict[str, Any]]:
 
 @mcp.tool(annotations=READ_ONLY)
 def container_inspect(container: str) -> dict[str, Any]:
-    """Inspect one container while omitting environment variables, command arguments and labels."""
+    """Inspect one container without environment variables, command arguments or raw labels; include the recorded image manifest digest and OCI revision claim when available."""
     container = _container(container)
     raw = _json("GET", f"/containers/{_quote(container)}/json") or {}
 
@@ -367,6 +367,10 @@ def container_inspect(container: str) -> dict[str, Any]:
     host = raw.get("HostConfig") or {}
     network = raw.get("NetworkSettings") or {}
     health = state.get("Health") or {}
+    descriptor = raw.get("ImageManifestDescriptor")
+    manifest_digest = descriptor.get("digest") if isinstance(descriptor, dict) else None
+    labels = config.get("Labels")
+    revision = labels.get("org.opencontainers.image.revision") if isinstance(labels, dict) else None
 
     networks = {}
     for name, value in (network.get("Networks") or {}).items():
@@ -392,6 +396,9 @@ def container_inspect(container: str) -> dict[str, Any]:
         "name": (raw.get("Name") or "").lstrip("/"),
         "image": config.get("Image"),
         "image_id": raw.get("Image"),
+        "image_manifest_digest": manifest_digest if isinstance(manifest_digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", manifest_digest) else None,
+        # A container label is a recorded claim, not verified image provenance.
+        "recorded_image_revision": revision if isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{40}", revision) else None,
         "created": raw.get("Created"),
         "platform": raw.get("Platform"),
         "configured_user": config.get("User") or "",
