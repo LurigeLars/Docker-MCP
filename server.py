@@ -1008,7 +1008,10 @@ def scheduled_task_status(task: str):
     task = _maintenance_alias(task)
     return _compact_runner_request(
         {"action": "scheduled_task_status", "task": task},
-        ("task", "state", "principal", "run_level", "last_run_time", "last_task_result"),
+        (
+            "task", "state", "principal", "run_level", "last_run_time", "last_task_result",
+            "next_run_time", "report_status", "report_header", "report_mtime",
+        ),
         timeout_seconds=12.0,
     )
 

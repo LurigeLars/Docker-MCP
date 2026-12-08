@@ -157,9 +157,15 @@ if (Test-Path -LiteralPath $LocalProjectConfig -PathType Leaf) {
 
 $HostRepositories = @{}
 $HostScheduledTasks = @{}
+$TradeSpineDailyTaskName = $null
 
 if (Test-Path -LiteralPath $HostMaintenanceConfig -PathType Leaf) {
     $HostConfig = Get-Content -LiteralPath $HostMaintenanceConfig -Raw | ConvertFrom-Json
+    $TradeSpineSetting = $HostConfig.trade_spine_daily_task_name
+    if ($TradeSpineSetting -is [string] -and $TradeSpineSetting -match '^[^\\*?\[\]\x00-\x1f]{1,238}\z' -and
+        $TradeSpineSetting -eq $TradeSpineSetting.Trim()) {
+        $TradeSpineDailyTaskName = $TradeSpineSetting
+    }
 
     $RepositoriesProperty = $HostConfig.PSObject.Properties["repositories"]
     if ($null -ne $RepositoriesProperty -and $null -ne $RepositoriesProperty.Value) {
@@ -1139,6 +1145,19 @@ function Invoke-RepositoryPull {
     }
 }
 
+function Get-ExactScheduledTask {
+    param([Parameter(Mandatory)][hashtable]$Cfg)
+    $Found = @(
+        Get-ScheduledTask -TaskName ([string]$Cfg.TaskName) -TaskPath ([string]$Cfg.TaskPath) -ErrorAction Stop |
+            Where-Object {
+                [string]::Equals($_.TaskName, [string]$Cfg.TaskName, [StringComparison]::Ordinal) -and
+                [string]::Equals($_.TaskPath, [string]$Cfg.TaskPath, [StringComparison]::Ordinal)
+            }
+    )
+    if ($Found.Count -ne 1) { throw "Allowlisted Scheduled Task was not resolved exactly once." }
+    return $Found[0]
+}
+
 function Get-AllowlistedScheduledTask {
     param([Parameter(Mandatory)][string]$Alias)
     if ($Alias -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$') {
@@ -1149,16 +1168,7 @@ function Get-AllowlistedScheduledTask {
     }
 
     $Cfg = $HostScheduledTasks[$Alias]
-    $Matches = @(
-        Get-ScheduledTask -TaskName ([string]$Cfg.TaskName) -TaskPath ([string]$Cfg.TaskPath) -ErrorAction Stop |
-            Where-Object {
-                [string]::Equals($_.TaskName, [string]$Cfg.TaskName, [StringComparison]::Ordinal) -and
-                [string]::Equals($_.TaskPath, [string]$Cfg.TaskPath, [StringComparison]::Ordinal)
-            }
-    )
-    if ($Matches.Count -ne 1) { throw "Allowlisted Scheduled Task was not resolved exactly once." }
-
-    return @{ Config = $Cfg; Task = $Matches[0] }
+    return @{ Config = $Cfg; Task = (Get-ExactScheduledTask -Cfg $Cfg) }
 }
 
 function Get-AllowlistedScheduledTaskState {
@@ -1184,6 +1194,61 @@ function Get-AllowlistedScheduledTaskState {
     }
 }
 
+function Get-TradeSpineReportMetadata {
+    param([Parameter(Mandatory)][string]$ProfileRoot)
+
+    $Metadata = @{ report_status = "missing"; report_header = $null; report_mtime = $null }
+    $Path = $ProfileRoot
+    try {
+        foreach ($Segment in @(".trade-spine", "rapporter", "trade-spine-daglig.md")) {
+            $Path = Join-Path $Path $Segment
+            $Item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+            $IsReport = $Segment -eq "trade-spine-daglig.md"
+            if (($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                $Item.PSIsContainer -eq $IsReport -or ($IsReport -and $Item.LinkType -eq "HardLink")) {
+                $Metadata.report_status = "unreadable"
+                return $Metadata
+            }
+        }
+
+        $Reader = [IO.StreamReader]::new($Item.FullName)
+        try {
+            $Prefix = [char[]]::new(64)
+            $Count = $Reader.ReadBlock($Prefix, 0, $Prefix.Length)
+            $Header = [regex]::Match([string]::new($Prefix, 0, $Count), '\A# trade-spine \u2014 [0-9]{4}-[0-9]{2}-[0-9]{2}(?=\r?\n|\z)')
+        }
+        finally { $Reader.Dispose() }
+        $Metadata.report_mtime = $Item.LastWriteTime.ToString("o")
+        $Metadata.report_status = if ($Header.Success) { "available" } else { "invalid_header" }
+        if ($Header.Success) { $Metadata.report_header = $Header.Value }
+    }
+    catch [System.Management.Automation.ItemNotFoundException] {
+        return $Metadata
+    }
+    catch {
+        $Metadata.report_status = "unreadable"
+    }
+    return $Metadata
+}
+
+function Get-TradeSpineDailyStatus {
+    if (-not $TradeSpineDailyTaskName) { throw "Read-only Trade Spine daily task is not configured." }
+    try {
+        $Task = Get-ExactScheduledTask -Cfg @{ TaskName = $TradeSpineDailyTaskName; TaskPath = "\" }
+        $Info = Get-ScheduledTaskInfo -InputObject $Task -ErrorAction Stop
+    }
+    catch { throw "Cannot read the configured Trade Spine daily task." }
+
+    $ProfileRoot = [Environment]::GetFolderPath("UserProfile")
+    $State = Get-TradeSpineReportMetadata -ProfileRoot $ProfileRoot
+    $State.task = "trade-spine"
+    $State.state = [string]$Task.State
+    $State.last_run_time = if ($Info.LastRunTime -gt [DateTime]::MinValue) { $Info.LastRunTime.ToString("o") } else { $null }
+    $State.last_task_result = [uint32]$Info.LastTaskResult
+    $State.next_run_time = if ($Info.NextRunTime -gt [DateTime]::MinValue) { $Info.NextRunTime.ToString("o") } else { $null }
+    return $State
+}
+
 function Wait-ScheduledTaskNotRunning {
     param([Parameter(Mandatory)][string]$Alias,[int]$TimeoutSeconds = 10)
     $Deadline = (Get-Date).AddSeconds($TimeoutSeconds)
@@ -1200,6 +1265,13 @@ function Invoke-AllowlistedScheduledTaskControl {
         [Parameter(Mandatory)][string]$Alias,
         [Parameter(Mandatory)][ValidateSet("start", "stop", "restart")][string]$Operation
     )
+
+    # Protect the reserved alias and the same Windows task under any other alias.
+    $Configured = $HostScheduledTasks[$Alias]
+    if ($Alias -eq "trade-spine" -or ($TradeSpineDailyTaskName -and
+        $Configured.TaskPath -eq "\" -and $Configured.TaskName -eq $TradeSpineDailyTaskName)) {
+        throw "Trade Spine daily task is read-only."
+    }
 
     $Before = Get-AllowlistedScheduledTaskState -Alias $Alias
     $Resolved = Get-AllowlistedScheduledTask -Alias $Alias
@@ -2104,6 +2176,49 @@ $null = $DefinitelyUnsetVariable
         }
         if ((Get-DevMaintenanceStatus -ReportDir $DevDir -Now $DevNow.AddDays(10)).report_status -ne "stale") { throw "Old DevToolMaintenance report was not reported as stale." }
 
+        & {
+            $TradeSpineDailyTaskName = "ExampleDailyReport"
+            $HostScheduledTasks = @{
+                "trade-spine" = @{ TaskName = "ExampleService"; TaskPath = "\" }
+                "accidental-write-alias" = @{ TaskName = $TradeSpineDailyTaskName; TaskPath = "\" }
+            }
+            function Get-ScheduledTask { throw "Mutation must be denied before Scheduler access." }
+            function Start-ScheduledTask { throw "Mutation reached Start-ScheduledTask." }
+            function Stop-ScheduledTask { throw "Mutation reached Stop-ScheduledTask." }
+            foreach ($Alias in @("trade-spine", "TRADE-SPINE", "accidental-write-alias")) {
+                foreach ($Operation in @("start", "stop", "restart")) {
+                    $Denied = $false
+                    try { [void](Invoke-AllowlistedScheduledTaskControl -Alias $Alias -Operation $Operation) }
+                    catch { $Denied = $_.Exception.Message -ceq "Trade Spine daily task is read-only." }
+                    if (-not $Denied) { throw "Trade Spine daily task control was not denied at the read-only boundary." }
+                }
+            }
+
+            if ((Get-TradeSpineReportMetadata -ProfileRoot $TestRoot).report_status -ne "missing") {
+                throw "Missing Trade Spine report was not reported as missing."
+            }
+            $Parent = Join-Path $TestRoot ".trade-spine\rapporter"
+            New-Item -ItemType Directory -Path $Parent -Force | Out-Null
+            $Report = Join-Path $Parent "trade-spine-daglig.md"
+            $Header = "# trade-spine $([char]0x2014) 2000-01-02"
+            [IO.File]::WriteAllText($Report, "$Header`r`nPRIVATE_BODY")
+            $Metadata = Get-TradeSpineReportMetadata -ProfileRoot $TestRoot
+            if ($Metadata.report_status -ne "available" -or $Metadata.report_header -cne $Header -or
+                $Metadata.report_mtime -cne (Get-Item -LiteralPath $Report).LastWriteTime.ToString("o")) {
+                throw "Trade Spine report did not return the exact bounded header and mtime."
+            }
+            [IO.File]::WriteAllText($Report, "$Header PRIVATE_SUFFIX")
+            $Metadata = Get-TradeSpineReportMetadata -ProfileRoot $TestRoot
+            if ($Metadata.report_status -ne "invalid_header" -or $null -ne $Metadata.report_header) {
+                throw "Unexpected Trade Spine report text escaped the header filter."
+            }
+            Move-Item -LiteralPath $Report -Destination (Join-Path $Parent "fixture.md")
+            New-Item -ItemType HardLink -Path $Report -Target (Join-Path $Parent "fixture.md") | Out-Null
+            if ((Get-TradeSpineReportMetadata -ProfileRoot $TestRoot).report_status -ne "unreadable") {
+                throw "A linked file was accepted as the Trade Spine report."
+            }
+        }
+
         Write-Host "maintenance runner self-test: PASS"
     }
     finally {
@@ -2427,14 +2542,17 @@ try {
                     }
                 }
                 elseif ($Action -eq "scheduled_task_status") {
-                    $State = Get-AllowlistedScheduledTaskState -Alias ([string]$Job.task)
-                    Write-JsonAtomic -Path (Join-Path $Results "$JobId.json") -Value @{
+                    $State = if ([string]$Job.task -eq "trade-spine") {
+                        Get-TradeSpineDailyStatus
+                    } else {
+                        Get-AllowlistedScheduledTaskState -Alias ([string]$Job.task)
+                    }
+                    $StatusResult = @{
                         job_id=$JobId; status="succeeded"; started_unix=$Started
                         finished_unix=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-                        task=$State.task; state=$State.state
-                        principal=$State.principal; run_level=$State.run_level
-                        last_run_time=$State.last_run_time; last_task_result=$State.last_task_result
                     }
+                    foreach ($Key in $State.Keys) { $StatusResult[$Key] = $State[$Key] }
+                    Write-JsonAtomic -Path (Join-Path $Results "$JobId.json") -Value $StatusResult
                 }
                 elseif ($Action -eq "scheduled_task_control") {
                     $Run = Invoke-AllowlistedScheduledTaskControl -Alias ([string]$Job.task) -Operation ([string]$Job.operation)
