@@ -1813,7 +1813,23 @@ function Invoke-RunnerSelfTest {
                 services = @{ sample = @{ port = 8760 } }
             }
         }
-        function Get-DockerConfiguredHostPorts { return @{ port = 8761; container = "sample" } }
+        $LASTEXITCODE = 0
+        function Get-Command {
+            param([string]$Name, [string]$ErrorAction)
+            if ($Name -ne "docker.exe") { throw "Unexpected command lookup: $Name" }
+            return @{ Source = "Invoke-FixtureDocker" }
+        }
+        function Invoke-FixtureDocker {
+            param([string]$Command, [string]$Argument, [Alias("aq")][switch]$AllQuiet)
+            if ($Command -eq "ps" -and $AllQuiet) { return "first", "second" }
+            if ($Command -eq "inspect") {
+                switch ($Argument) {
+                    "first" { return '[{"Id":"first","Name":"/first","HostConfig":{"PortBindings":{"3000/tcp":[{"HostPort":"3000"}]}}}]' }
+                    "second" { return '[{"Id":"second","Name":"/second","HostConfig":{"PortBindings":{"8770/tcp":[{"HostPort":"8761"},{"HostPort":"8761"}]}}}]' }
+                }
+            }
+            throw "Unexpected Docker fixture command: $Command $Argument"
+        }
         function Get-NetTCPConnection {
             param([string]$State, [string]$ErrorAction)
             $ListenerReads.Add($State)
@@ -1827,6 +1843,7 @@ function Invoke-RunnerSelfTest {
         if ($ListenerReads.Count -ne 1 -or $ListenerReads[0] -ne "Listen" -or
             $Ports.services.Count -ne 1 -or $Ports.services[0].listener.processes.Count -ne 1 -or
             $Ports.docker_reserved_ports.Count -ne 1 -or $Ports.unregistered_listeners.Count -ne 1 -or
+            $Ports.docker_reserved_ports[0].port -ne 8761 -or
             $Ports.unregistered_listeners[0].port -ne 8762) {
             throw "Batched MCP port status lost coverage or repeated its listener query."
         }

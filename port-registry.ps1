@@ -137,7 +137,7 @@ function Get-DockerConfiguredHostPorts {
         }
     }
 
-    return @($Rows | Sort-Object port, container -Unique)
+    return @($Rows | Sort-Object { $_.port }, { $_.container } -Unique)
 }
 
 
