@@ -3,6 +3,7 @@
 This is NOT a Docker/Windows integration test and must not be treated as one.
 """
 from pathlib import Path
+import re
 import unittest
 
 SCRIPT = (Path(__file__).resolve().parents[1] /
@@ -46,6 +47,17 @@ class OfflineStageInstallerTests(unittest.TestCase):
             "if ($LASTEXITCODE -ne 0)", "dockerExe build --pull",
         ):
             self.assertIn(required, self.code)
+
+    def test_windows_staging_requires_the_runner_dockerfiles_exact_base_pin(self):
+        dockerfile = SCRIPT.parents[2] / "local-test-runner" / "Dockerfile"
+        base = next(line for line in dockerfile.read_text(encoding="utf-8").splitlines()
+                    if line.startswith("FROM "))
+        pin_guard = re.search(r"\$dockerfile -cnotmatch '([^']+)'", self.code)
+        self.assertIsNotNone(pin_guard)
+        pattern = pin_guard.group(1)
+        self.assertRegex(base, pattern)
+        self.assertNotRegex(base.split("@", 1)[0], pattern)
+        self.assertNotRegex(base[:-1] + ("0" if base[-1] != "0" else "1"), pattern)
 
     def test_docker_binary_is_resolved_and_verified_before_execution(self):
         # The Docker install root is not necessarily in ProgramFiles.

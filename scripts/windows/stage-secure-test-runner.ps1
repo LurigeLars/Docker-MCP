@@ -83,7 +83,7 @@ if ($LASTEXITCODE -ne 0 -or $secopt -notmatch 'name=seccomp,') {
     throw 'Seccomp enforcement is absent on the Docker daemon.'
 }
 $dockerfile = Get-Content -LiteralPath (Join-Path $repoRoot 'local-test-runner\Dockerfile') -Raw
-if ($dockerfile -notmatch '(?m)^FROM python:3\.12\.15-alpine3\.24@sha256:2055081c860db8c842b663415b795b026e7e5cc63b59c5193fcc9997713ea5b8\s*$') {
+if ($dockerfile -cnotmatch '(?m)^FROM python:3\.14\.10-alpine3\.25@sha256:d5fe583f72c4f47abe7ba4c360cf54c02173371c090d1fd65d4a50e51e809fba\s*$') {
     throw 'Pinned, reviewed Alpine Dockerfile base has changed.'
 }
 & $dockerExe image inspect $imageTag *> $null

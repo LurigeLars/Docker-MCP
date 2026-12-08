@@ -1,9 +1,11 @@
-FROM python:3.12-alpine
+FROM python:3.14.10-alpine3.25@sha256:d5fe583f72c4f47abe7ba4c360cf54c02173371c090d1fd65d4a50e51e809fba
 ARG SOURCE_REVISION=unknown
 LABEL org.opencontainers.image.source="https://github.com/LurigeLars/Docker-MCP" \
       org.opencontainers.image.revision="${SOURCE_REVISION}"
-# The base tag lags Alpine security fixes (zlib, krb5, openssl, musl on 2026-11-25).
-RUN apk upgrade --no-cache
+# The proxy uses only the standard library. Remove pip and its bundled wheel.
+RUN apk upgrade --no-cache \
+    && python -m pip uninstall --yes pip \
+    && rm -rf /usr/local/lib/python3.14/ensurepip
 COPY proxy.py /app/proxy.py
 RUN chmod 0444 /app/proxy.py
 ENTRYPOINT ["python", "/app/proxy.py"]

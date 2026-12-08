@@ -22,6 +22,9 @@ from Git are hostile code and run exclusively inside the short-lived sandbox.
    Audit all Python dependencies and the base image, then capture its **exact**
    64-digit local Docker image ID, not a tag:
    `docker image inspect --format "{{.Id}}" <built-image-tag>`.
+   Keep the Windows staging command's exact base-pin check synchronized with
+   the Dockerfile. The sandbox uses Python 3.14 and installs its test dependencies
+   at build time. The runtime has no pip or ensurepip.
 2. Choose a private, access-controlled directory **outside all Docker-MCP
    control mounts** (e.g. under the user's LocalAppData). Copy
    `config.local.example.json` to `config.json`, edit exact repo,
