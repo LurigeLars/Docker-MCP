@@ -21,6 +21,7 @@ const MAX_OUTPUT_CHARS: usize = 512_000;
 const ERROR_TAIL_CHARS: usize = 12_000;
 pub const SEVERITIES: [&str; 5] = ["critical", "high", "medium", "low", "unspecified"];
 static PACKAGE_TYPE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_.+-]{1,40}$").unwrap());
+static IMAGE_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^sha256:[0-9a-f]{64}$").unwrap());
 // One Scout job at a time keeps peak scratch usage bounded, as in server.py.
 static SCOUT_LOCK: Mutex<()> = Mutex::new(());
 
@@ -49,7 +50,7 @@ pub fn assert_image_size(image: &str) -> Result<(), String> {
 
 fn check_image_size(image: &str, raw: &Value, limit: i64) -> Result<(), String> {
     let size = py_int_or_zero(raw.get("Size")).unwrap_or(0);
-    if size > limit {
+    if limit > 0 && size > limit {
         return Err(format!(
             "Docker Scout remote scan refused: {image} is {}, above the configured {} limit. \
              Use scout_full_scan for host-based scanning instead.",
@@ -58,6 +59,21 @@ fn check_image_size(image: &str, raw: &Value, limit: i64) -> Result<(), String> 
         ));
     }
     Ok(())
+}
+
+pub fn resolve_sbom_image(image: &str) -> Result<String, String> {
+    let raw = api_json(&format!("/images/{}/json", quote(image)))?;
+    check_image_size(image, &raw, max_image_bytes())?;
+    // Scout sends repository slashes literally. Use the same image's immutable ID
+    // so inspect and export stay within the existing proxy policy.
+    sbom_image_id(&raw).map(str::to_owned)
+}
+
+fn sbom_image_id(raw: &Value) -> Result<&str, String> {
+    raw.get("Id")
+        .and_then(Value::as_str)
+        .filter(|id| IMAGE_ID.is_match(id))
+        .ok_or_else(|| "Docker image inspection did not return an immutable image ID".into())
 }
 
 /// The environment for one Scout run: Hub credentials only from tmpfs files, never inherited.
@@ -276,6 +292,21 @@ mod tests {
         let error = check_image_size("img:1", &serde_json::json!({"Size": 2_000_000_000}), 1_000_000_000).unwrap_err();
         assert!(error.contains("Use scout_full_scan for host-based scanning instead."), "{error}");
         assert!(check_image_size("img:1", &serde_json::json!({"Size": 1}), 1_000_000_000).is_ok());
+        assert!(check_image_size("img:1", &serde_json::json!({"Size": 1}), 0).is_ok());
+    }
+
+    #[test]
+    fn sbom_only_accepts_a_full_image_id_from_inspection() {
+        let id = format!("sha256:{}", "a".repeat(64));
+        let inspected = serde_json::json!({"Id": id, "RepoTags": ["example/image:latest"]});
+        assert_eq!(sbom_image_id(&inspected).unwrap(), id);
+        for raw in [
+            serde_json::json!({"RepoTags": ["example/image:latest"]}),
+            serde_json::json!({"Id": "sha256:123"}),
+            serde_json::json!({"Id": format!("{id}/get")}),
+        ] {
+            assert!(sbom_image_id(&raw).is_err());
+        }
     }
 
     #[cfg(unix)]

@@ -337,6 +337,13 @@ Docker Scout:
 - `scout_sbom`
 - `scout_compare`
 
+`scout_sbom` resolves a local image reference to its immutable engine image ID
+through the existing inspect endpoint. Scout then reads that ID using the
+proxy's existing inspect and single-image export rules. This supports
+namespaced image tags while preserving the public size limit. Use
+`scout_full_scan` for a host-side CVE scan and check `scan_complete` in the
+maintenance job result.
+
 The project intentionally does **not** expose arbitrary `docker exec`, `docker run`, shell access, generic container deletion, arbitrary Compose paths, arbitrary builds, or the raw Docker socket.
 
 ## Requirements

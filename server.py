@@ -259,10 +259,11 @@ def _read_runtime_secret(path: str) -> str | None:
     return value or None
 
 
-def _assert_scout_image_size(image: str) -> None:
+def _assert_scout_image_size(image: str, raw: dict[str, Any] | None = None) -> None:
     if SCOUT_MAX_IMAGE_BYTES <= 0:
         return
-    raw = _json("GET", f"/images/{_quote(image)}/json") or {}
+    if raw is None:
+        raw = _json("GET", f"/images/{_quote(image)}/json") or {}
     size = int(raw.get("Size") or 0)
     if size > SCOUT_MAX_IMAGE_BYTES:
         raise ValueError(
@@ -1322,13 +1323,17 @@ def scout_recommendations(image: str) -> str:
 def scout_sbom(image: str, package_type: str | None = None) -> str:
     """Return a package-list SBOM for a local image."""
     image = _image(image)
-    _assert_scout_image_size(image)
+    raw = _json("GET", f"/images/{_quote(image)}/json") or {}
+    _assert_scout_image_size(image, raw)
+    image_id = raw.get("Id")
+    if not isinstance(image_id, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+        raise ValueError("Docker image inspection did not return an immutable image ID")
     args = ["sbom", "--format", "list"]
     if package_type:
         if not re.fullmatch(r"[A-Za-z0-9_.+-]{1,40}", package_type):
             raise ValueError("Invalid package type")
         args += ["--only-package-type", package_type]
-    args.append(f"local://{image}")
+    args.append(f"local://{image_id}")
     return _scout(args)
 
 

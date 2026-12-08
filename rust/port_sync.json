@@ -20,7 +20,7 @@
   },
   "functions": {
     "_api": "d2b601aa996a6895a770cfd3384e1da4e5dada420e5a93833e108a092229e916",
-    "_assert_scout_image_size": "53735b7007007edc33384b68d908ae07118c85b368966455e5eda1f9889b0206",
+    "_assert_scout_image_size": "ed512f981a8f85a9dceaed9b18f2970ef235674a83a95037243eb25c1961fc8a",
     "_audit_inventory": "2b8763fc661eabd83fc6fb90771d67404302be615a42bd712bf6f1a24a880b15",
     "_bytes_human": "8de35fe3fdf729ad84a19b476eee539dfdeee4cbb0f0a14283a960cd77f64e8d",
     "_compact_runner_request": "a70e09b63775545488e27a7e51696238e14bbd94a5f1bc0cb76fd4399ed62f9f",
@@ -75,7 +75,7 @@
     "scout_full_scan": "f0b9396d4197c7e1370fd34af128e906702ec27963f4032ac4a7050298bbabea",
     "scout_quickview": "9acaaa19aa824216f28704cb72a5809dab05415302db2dbaf5c0e4ebea978433",
     "scout_recommendations": "adbc5504662c4b127ddf49086cecf263d035df831aca825fa999db1c9495f36d",
-    "scout_sbom": "152384163ae1ebd228a65223177a8b8531510be361087f35957b1949f5accfae"
+    "scout_sbom": "79a6636699aed16c63fbc125dd7b204762f0d5fc42356d4fdae6669702a6b8cf"
   },
   "unclassified_tools": [],
   "usage": {
