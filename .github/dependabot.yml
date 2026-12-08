@@ -78,7 +78,7 @@ updates:
     directory: "/local-test-runner"
     multi-ecosystem-group: weekly-dependencies
     patterns: ["*"]
-    # Keep the reviewed Python 3.12 interpreter line; interpreter upgrades
+    # Keep the reviewed Python 3.14 interpreter line; interpreter upgrades
     # require a dedicated regression and image security review.
     ignore:
       - dependency-name: "python"
