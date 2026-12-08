@@ -714,9 +714,8 @@ be an active Dockerfile build-stage/base dependency.",
            annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = true))]
     async fn scout_sbom(&self, Parameters(a): Parameters<ScoutSbomArgs>) -> Result<CallToolResult, String> {
         let image = valid(&IMAGE_REF, a.image, "Invalid image reference")?;
-        let probe = image.clone();
-        blocking(move || scout::assert_image_size(&probe)).await?;
-        let args = scout::sbom_args(&image, a.package_type.as_deref())?;
+        let image_id = blocking(move || scout::resolve_sbom_image(&image)).await?;
+        let args = scout::sbom_args(&image_id, a.package_type.as_deref())?;
         scout_run(vec![], args).await
     }
 

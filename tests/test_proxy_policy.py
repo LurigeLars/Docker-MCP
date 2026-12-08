@@ -9,6 +9,15 @@ IMAGE_ID = "sha256:" + ("a" * 64)
 
 
 class ProxyPolicyTests(unittest.TestCase):
+    def test_scout_inspect_keeps_the_existing_proxy_boundary(self):
+        namespaced = "/v1.54/images/example/package:1.0/json"
+        immutable = f"/v1.54/images/{IMAGE_ID}/json"
+        self.assertTrue(proxy.allowed("GET", namespaced.replace("example/", "example%2F")))
+        self.assertTrue(proxy.allowed("GET", immutable))
+        self.assertFalse(proxy.allowed("GET", namespaced))
+        self.assertFalse(proxy.allowed("GET", immutable + "?unexpected=1"))
+        self.assertFalse(proxy.allowed("POST", immutable))
+
     def test_scout_export_allows_one_immutable_image_id(self):
         self.assertTrue(
             proxy.allowed("GET", f"/v1.54/images/get?names={IMAGE_ID}")
