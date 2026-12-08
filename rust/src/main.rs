@@ -167,7 +167,10 @@ async fn runner(payload: Value, fields: &'static [&'static str], timeout: f64) -
 const REPO_STATUS_FIELDS: &[&str] = &["repo", "branch", "head", "clean", "conflicts", "origin_ok", "eligible_for_pull"];
 const REPO_PULL_FIELDS: &[&str] = &["action", "repo", "branch", "before_head", "after_head", "changed", "clean"];
 const PORT_FIELDS: &[&str] = &["version", "range_start", "range_end", "services", "docker_reserved_ports", "unregistered_listeners"];
-const TASK_STATUS_FIELDS: &[&str] = &["task", "state", "principal", "run_level", "last_run_time", "last_task_result"];
+const TASK_STATUS_FIELDS: &[&str] = &[
+    "task", "state", "principal", "run_level", "last_run_time", "last_task_result",
+    "next_run_time", "report_status", "report_header", "report_mtime",
+];
 const TASK_CONTROL_FIELDS: &[&str] = &["action", "task", "operation", "before_state", "after_state", "last_task_result"];
 const DISK_FIELDS: &[&str] = &["measurement_status", "measured_unix", "drives"];
 const DEV_MAINTENANCE_FIELDS: &[&str] = &[

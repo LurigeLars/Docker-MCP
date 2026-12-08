@@ -305,6 +305,16 @@ Windows host; a scan error, High/Critical CVE or missing receipt blocks release.
 - `cleanup_superseded_images` — deletes only explicitly supplied local image refs after verifying that no running or stopped container uses the resolved image; multiple aliases must be supplied explicitly and are untagged one by one without force
 - `compose_redeploy`
 
+## Trade Spine daily report (read-only)
+
+For the local Trade Spine daily report, set `trade_spine_daily_task_name` in the
+host-only `host-maintenance.local.json` to the exact registered name of the
+root-folder task, then reload the Maintenance Runner through the normal
+deployment workflow. `scheduled_task_status(task="trade-spine")` returns its
+state, last result, last and next run times, and the report header and mtime
+when available. The runner reads the fixed daily report under its user
+profile. The `trade-spine` alias and the configured report task are read-only.
+
 ## Host disk capacity (read-only)
 
 `host_disk_usage` queries the existing allowlisted Windows maintenance runner for

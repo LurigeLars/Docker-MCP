@@ -237,6 +237,29 @@ class HostMaintenanceBoundaryTests(unittest.TestCase):
         self.assertEqual(result["principal"], "SYSTEM")
         self.assertEqual(result["run_level"], "Highest")
 
+    def test_trade_spine_status_only_projects_report_metadata_and_timing(self):
+        raw = {
+            "status": "succeeded",
+            "task": "trade-spine",
+            "state": "Ready",
+            "last_run_time": "2000-01-02T21:30:01+01:00",
+            "last_task_result": 0,
+            "next_run_time": "2000-01-03T21:30:00+01:00",
+            "report_status": "available",
+            "report_header": "# trade-spine — 2000-01-02",
+            "report_mtime": "2000-01-02T21:30:26+01:00",
+        }
+        with unittest.mock.patch.object(
+            server, "_runner_request", return_value={**raw, "output": "private"}
+        ) as runner:
+            result = json.loads(server.scheduled_task_status("trade-spine"))
+
+        runner.assert_called_once_with(
+            {"action": "scheduled_task_status", "task": "trade-spine"},
+            timeout_seconds=12.0,
+        )
+        self.assertEqual(result, raw)
+
     def test_repo_pull_payload_has_no_path_branch_remote_or_arguments(self):
         raw = {
             "status": "succeeded",
