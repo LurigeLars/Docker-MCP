@@ -8,11 +8,14 @@ RUNNER = (ROOT / "maintenance-runner.ps1").read_text(encoding="utf-8")
 
 
 class FirecrawlEphemeralRefreshRegistrationTests(unittest.TestCase):
-    def test_only_two_fixed_new_one_service_aliases_are_registered(self):
-        self.assertIn("'firecrawl-redis-refresh' = @('refresh-redis','redis')", PROMOTE)
-        self.assertIn("'firecrawl-rabbitmq-refresh' = @('refresh-rabbitmq','rabbitmq')", PROMOTE)
-        self.assertIn("'security\\refresh-ephemeral.ps1'", PROMOTE)
-        self.assertIn("Reviewed Firecrawl ephemeral refresh implementation not present.", PROMOTE)
+    def test_retired_queue_aliases_are_not_registered_or_required(self):
+        active = PROMOTE.split("$ServiceMap = [ordered]@{", 1)[1].split("$ConfigPath =", 1)[0]
+        for alias in ("firecrawl-redis-refresh", "firecrawl-rabbitmq-refresh"):
+            self.assertNotIn(alias, active)
+        self.assertNotIn("refresh-ephemeral.ps1", PROMOTE)
+        self.assertIn("Remove-RetiredFirecrawlQueueAliases -Config $Cfg -Root $FirecrawlRoot", PROMOTE)
+        self.assertIn("rust-active-v1", PROMOTE)
+        self.assertIn("$Config.PSObject.Properties.Remove($Alias)", PROMOTE)
 
     def test_searxng_refresh_exact_alias_and_scan_gate(self):
         self.assertIn("'firecrawl-searxng-refresh' = @('refresh-searxng','searxng')", PROMOTE)
