@@ -45,8 +45,8 @@ class RefreshGithubStdioTests(unittest.TestCase):
                           "docker system prune", "github_pat.dpapi",
                           "gateway.env", "Write-Output $Plan"):
             self.assertNotIn(forbidden, SCRIPT)
-        self.assertIn("refresh-github-stdio.ps1", PROMOTE)
-        self.assertIn("& $RefreshStdio", PROMOTE)
+        self.assertNotIn("refresh-github-stdio.ps1", PROMOTE)
+        self.assertNotIn("& $RefreshStdio", PROMOTE)
 
 
 if __name__ == "__main__":

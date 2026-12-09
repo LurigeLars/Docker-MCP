@@ -568,6 +568,7 @@ fast-forward the clean `Docker-MCP` checkout with `repo_pull_ff`, then invoke
 `operation="redeploy_current"`, and **no service list**. This uses the
 **existing** local allowlist entry; it does not create a new remote permission.
 The script skips gateway recreation if its image and JavaScript already match.
+For verified Rust Firecrawl production, the policy migration removes only the two exact retired queue refresh aliases, after confirming that no legacy queue containers remain. It never removes queue data or containers. Completed version-specific GitHub stdio migrations are no longer called by routine promotion; current GitHub stdio lifecycle remains with its own launcher.
 It requires exactly its own active dispatched maintenance job and no queued
 or concurrent processing jobs, backs up the currently installed runner files,
 checks PowerShell syntax, invokes the existing host-only installer, then

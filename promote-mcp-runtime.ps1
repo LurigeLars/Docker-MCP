@@ -176,21 +176,57 @@ function Refresh-InstalledMaintenanceRunner {
     }
 }
 
+# Revoke only the exact retired queue bindings after verifying the Rust runtime.
+# Do not remove any container, volume, legacy implementation or unrelated policy.
+function Remove-RetiredFirecrawlQueueAliases {
+    param([Parameter(Mandatory)][pscustomobject]$Config, [Parameter(Mandatory)][string]$Root)
+    $Retired = [ordered]@{
+        'firecrawl-redis-refresh' = @('refresh-redis','redis')
+        'firecrawl-rabbitmq-refresh' = @('refresh-rabbitmq','rabbitmq')
+    }
+    $Present = @($Retired.Keys | Where-Object { $null -ne $Config.PSObject.Properties[$_] })
+    if ($Present.Count -eq 0) { return $false }
+    # Validate all entries before changing any of them.
+    foreach ($Alias in $Present) {
+        $Entry = $Config.PSObject.Properties[$Alias].Value
+        $Definition = $Retired[$Alias]
+        if ($null -eq $Entry -or
+            [string]$Entry.working_dir -ine $Root -or
+            [string]$Entry.handler.script -ine (Join-Path $Root 'fc.ps1') -or
+            @($Entry.files | Where-Object { $_ }).Count -ne 0 -or
+            ($Entry.services -join '|') -cne $Definition[1] -or
+            ($Entry.handler.operations.PSObject.Properties.Name -join '|') -cne 'redeploy_current' -or
+            ($Entry.handler.operations.redeploy_current -join '|') -cne ("-Action|" + $Definition[0])) {
+            throw 'Retired queue alias differs from the reviewed historical binding; no policy changes made.'
+        }
+    }
+    $Marker = Join-Path (Join-Path $env:LOCALAPPDATA 'FirecrawlLocal') 'rust-transition.lock'
+    if (-not (Test-Path -LiteralPath $Marker -PathType Leaf) -or
+        (Get-Content -LiteralPath $Marker -Raw).Trim() -cne 'rust-active-v1') {
+        throw 'Rust production marker unverified; retired queue aliases unchanged.'
+    }
+    $Shape = @(& docker inspect --format '{{.Config.Image}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|{{.State.Running}}|{{range .Mounts}}{{if eq .Destination "/var/lib/research"}}{{.Name}}:{{.RW}}{{end}}{{end}}' 'firecrawl-api-1')
+    if ($LASTEXITCODE -ne 0 -or $Shape.Count -ne 1 -or $Shape[0] -cne 'firecrawl-rust-api:local|firecrawl|api|true|firecrawl_rust-jobs:true') {
+        throw 'Rust production identity unverified; retired queue aliases unchanged.'
+    }
+    $Services = @(& docker ps -a --filter 'label=com.docker.compose.project=firecrawl' --format '{{.Label "com.docker.compose.service"}}')
+    if ($LASTEXITCODE -ne 0 -or $Services -cnotcontains 'api' -or
+        @($Services | Where-Object { $_ -in @('redis','rabbitmq','nuq-postgres') }).Count -ne 0) {
+        throw 'Legacy queue absence unverified; retired queue aliases unchanged.'
+    }
+    foreach ($Alias in $Present) { $Config.PSObject.Properties.Remove($Alias) }
+    return $true
+}
+
 function Enable-ReviewedFirecrawlPlaywrightActions {
     # Narrow host policy migration: six exact reviewed actions, no caller input,
     # and no generic shell/build/restart privilege granted to the container.
     $FirecrawlRoot = 'C:\ClaudeCode\firecrawl-local'
     Assert-CleanSource -Path $FirecrawlRoot -Repository 'firecrawl-local-mcp'
-    foreach ($Relative in @('fc.ps1','security\staged-playwright-image.ps1','security\Dockerfile.playwright-security','security\refresh-ephemeral.ps1','security\refresh-searxng.ps1','security\refresh-node-helpers.ps1','security\refresh-public-gateway.ps1','security\refresh-node-runtime.ps1')) {
+    foreach ($Relative in @('fc.ps1','security\staged-playwright-image.ps1','security\Dockerfile.playwright-security','security\refresh-searxng.ps1','security\refresh-node-helpers.ps1','security\refresh-public-gateway.ps1','security\refresh-node-runtime.ps1')) {
         Require-File (Join-Path $FirecrawlRoot $Relative)
     }
     $FcText = Get-Content -LiteralPath (Join-Path $FirecrawlRoot 'fc.ps1') -Raw
-    $RefreshSource = Get-Content -LiteralPath (Join-Path $FirecrawlRoot 'security\refresh-ephemeral.ps1') -Raw
-    if ($RefreshSource -notmatch 'function Invoke-FirecrawlEphemeralRefresh' -or
-        $RefreshSource -notmatch '--no-deps --no-build --force-recreate' -or
-        $RefreshSource -notmatch 'scout cves --only-severity critical,high --only-fixed --exit-code') {
-        throw 'Reviewed Firecrawl ephemeral refresh implementation not present.'
-    }
     $SearchRefresh = Get-Content -LiteralPath (Join-Path $FirecrawlRoot 'security\refresh-searxng.ps1') -Raw
     if ($SearchRefresh -notmatch 'function Invoke-FirecrawlSearchBackendRefresh' -or
         $SearchRefresh -notmatch '--no-deps --no-build --force-recreate' -or
@@ -224,8 +260,6 @@ function Enable-ReviewedFirecrawlPlaywrightActions {
         'firecrawl-playwright-deploy' = @('deploy-playwright','playwright-service')
         'firecrawl-browser-deploy' = @('deploy-browser','browser-session-service')
         'firecrawl-proxy-deploy' = @('deploy-proxy','playwright-public-proxy-service')
-        'firecrawl-redis-refresh' = @('refresh-redis','redis')
-        'firecrawl-rabbitmq-refresh' = @('refresh-rabbitmq','rabbitmq')
         'firecrawl-searxng-refresh' = @('refresh-searxng','searxng')
         'firecrawl-search-proxy-refresh' = @('refresh-search-proxy','searxng-proxy')
         'firecrawl-public-gateway-refresh' = @('refresh-gateway','gateway')
@@ -242,7 +276,7 @@ function Enable-ReviewedFirecrawlPlaywrightActions {
         [string]$Existing.Value.handler.script -ine (Join-Path $FirecrawlRoot 'fc.ps1')) {
         throw 'Existing Firecrawl policy does not match the reviewed host mapping.'
     }
-    $Changed = $false
+    $Changed = Remove-RetiredFirecrawlQueueAliases -Config $Cfg -Root $FirecrawlRoot
     foreach ($Alias in $ServiceMap.Keys) {
         $Action = $ServiceMap[$Alias][0]
         $Service = $ServiceMap[$Alias][1]
@@ -616,15 +650,5 @@ switch ($Target) {
         }
         Refresh-InstalledMaintenanceRunner
         Enable-ReviewedFirecrawlPlaywrightActions
-        # Fixed and fail-closed: retire only the v2.0.2 shared stdio backend
-        # after independently verifying that no local stdio client uses it.
-        $RetireScript = Join-Path $SourceRoot 'retire-unused-github-stdio.ps1'
-        Require-File $RetireScript
-        & $RetireScript
-        if (-not $?) { throw 'Reviewed GitHub stdio retirement verification failed.' }
-        $RefreshStdio = Join-Path $SourceRoot 'refresh-github-stdio.ps1'
-        Require-File $RefreshStdio
-        & $RefreshStdio
-        if (-not $?) { throw 'Reviewed GitHub stdio refresh failed.' }
     }
 }

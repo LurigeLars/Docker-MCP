@@ -221,3 +221,56 @@ Remove-Item Function:\docker
 # The mock's last exit code would otherwise become this script's own.
 $global:LASTEXITCODE = 0
 Write-Output 'REVIEWED_RUNTIME_GATE_FIXTURES_OK'
+
+# Retired queue policy: test the actual helper without a Docker installation.
+& {
+    $PromotionAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root 'promote-mcp-runtime.ps1'), [ref]$null, [ref]$null)
+    $Definition = $PromotionAst.Find({param($Node) $Node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $Node.Name -eq 'Remove-RetiredFirecrawlQueueAliases'},$true)
+    if ($null -eq $Definition) { throw 'Retired queue policy helper missing.' }
+    . ([scriptblock]::Create($Definition.Extent.Text))
+    $FixtureRoot = Join-Path ([IO.Path]::GetTempPath()) 'example-firecrawl'
+    $script:LegacyPresent = $false
+    $script:BadMarker = $false
+    function Test-Path { return $true }
+    function Get-Content { if ($script:BadMarker) { return 'legacy' }; return 'rust-active-v1' }
+    function docker {
+        $global:LASTEXITCODE = 0
+        if ($args[0] -eq 'inspect') { return 'firecrawl-rust-api:local|firecrawl|api|true|firecrawl_rust-jobs:true' }
+        if ($args[0] -eq 'ps') {
+            if ($script:LegacyPresent) { return @('api','rabbitmq') }
+            return @('api','mcp')
+        }
+        throw 'Unexpected Docker command in retired queue policy test.'
+    }
+    function New-QueuePolicyFixture {
+        $Cfg = [pscustomobject]@{ unrelated = [pscustomobject]@{ keep=$true } }
+        foreach ($Service in @('redis','rabbitmq')) {
+            $Cfg | Add-Member -NotePropertyName "firecrawl-$Service-refresh" -NotePropertyValue ([pscustomobject]@{
+                working_dir=$FixtureRoot; files=@(); services=@($Service)
+                handler=[pscustomobject]@{script=(Join-Path $FixtureRoot 'fc.ps1');operations=[pscustomobject]@{redeploy_current=@('-Action',"refresh-$Service")}}
+            })
+        }
+        return $Cfg
+    }
+    $Cfg = New-QueuePolicyFixture
+    $script:LegacyPresent = $true
+    $Blocked = $false
+    try { [void](Remove-RetiredFirecrawlQueueAliases -Config $Cfg -Root $FixtureRoot) } catch { $Blocked = $true }
+    if (-not $Blocked -or @($Cfg.PSObject.Properties.Name).Count -ne 3) { throw 'Legacy queue presence must prevent removal.' }
+    $script:LegacyPresent = $false
+    $script:BadMarker = $true
+    $Blocked = $false
+    try { [void](Remove-RetiredFirecrawlQueueAliases -Config $Cfg -Root $FixtureRoot) } catch { $Blocked = $true }
+    if (-not $Blocked -or $null -eq $Cfg.PSObject.Properties['firecrawl-redis-refresh']) { throw 'Unverified Rust marker must prevent removal.' }
+    $script:BadMarker = $false
+    $Cfg.'firecrawl-rabbitmq-refresh'.handler.operations.redeploy_current = @('-Action','unexpected')
+    $Blocked = $false
+    try { [void](Remove-RetiredFirecrawlQueueAliases -Config $Cfg -Root $FixtureRoot) } catch { $Blocked = $true }
+    if (-not $Blocked -or $null -eq $Cfg.PSObject.Properties['firecrawl-redis-refresh']) { throw 'Unexpected binding must prevent all removal.' }
+    $Cfg = New-QueuePolicyFixture
+    if (-not (Remove-RetiredFirecrawlQueueAliases -Config $Cfg -Root $FixtureRoot) -or
+        @($Cfg.PSObject.Properties.Name).Count -ne 1 -or -not $Cfg.unrelated.keep) {
+        throw 'Exact retired queue cleanup did not preserve unrelated policy.'
+    }
+    if (Remove-RetiredFirecrawlQueueAliases -Config $Cfg -Root $FixtureRoot) { throw 'Retired queue cleanup was not idempotent.' }
+}
