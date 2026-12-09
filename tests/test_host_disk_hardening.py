@@ -48,6 +48,9 @@ class HostDiskTelemetryTests(unittest.TestCase):
             with patch.object(server, "_runner_request", side_effect=[
                 {"status": "succeeded", "drives": [{"volume": "C:"}], "internal": "private"},
                 {"status": "failed", "error": "private"},
+                {"status": "succeeded", "startup_status": "configured", "process_status": "running",
+                 "process_count": 1, "measured_unix": 123, "output": "private", "command_line": "private",
+                 "principal": "private"},
             ]) as send:
                 result = server.json.loads(server.maintenance_runner_status(include_host_checks=True))
 
@@ -55,9 +58,11 @@ class HostDiskTelemetryTests(unittest.TestCase):
             "status": "running",
             "disk": {"status": "succeeded", "drives": [{"volume": "C:"}]},
             "ports": {"status": "failed"},
+            "trade_alert": {"status": "succeeded", "startup_status": "configured",
+                            "process_status": "running", "process_count": 1, "measured_unix": 123},
         })
         self.assertEqual([call.args[0] for call in send.call_args_list], [
-            {"action": "host_disk_usage"}, {"action": "port_registry_status"},
+            {"action": "host_disk_usage"}, {"action": "port_registry_status"}, {"action": "trade_alert_status"},
         ])
 
     def test_host_runner_accepts_no_client_path_and_uses_fixed_ready_drives(self):
