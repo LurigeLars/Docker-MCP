@@ -5,7 +5,7 @@ $ErrorActionPreference = 'Stop'
 if (-not $IsWindows) { throw 'Windows runtime required.' }
 $Dockerfile = Join-Path $PSScriptRoot 'Dockerfile.gateway'
 $Vex = Join-Path $PSScriptRoot 'security\vex\gateway.openvex.json'
-$Tag = 'dockerlocal-gateway:node-26.13.1-r2'
+$Tag = 'dockerlocal-gateway:node-26.15.0-r3'
 $CandidateTag = 'dockerlocal-gateway:reviewed-' + [guid]::NewGuid().ToString('N')
 $Hashes = @{}
 function Get-GatewaySourceRevision {
