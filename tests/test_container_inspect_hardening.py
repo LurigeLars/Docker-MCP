@@ -51,6 +51,12 @@ class ContainerInspectSecurityTests(unittest.TestCase):
         self.assertNotIn("Env", result)
         self.assertNotIn("Cmd", result)
 
+    def test_oom_state_preserves_boolean_and_unknown(self):
+        for state, expected in (({"OOMKilled": True}, True), ({"OOMKilled": False}, False),
+                                ({}, None), ({"OOMKilled": "invalid"}, None)):
+            with unittest.mock.patch.object(server, "_json", return_value={"State": state}):
+                self.assertIs(server.container_inspect("example")["state"]["oom_killed"], expected)
+
     def test_empty_configured_user_is_preserved_for_entrypoint_managed_images(self):
         raw = {
             "Id": "a" * 64,
