@@ -4,7 +4,11 @@ $Root = Split-Path $PSScriptRoot -Parent
 $Builder = Join-Path $Root 'build-gateway-runtime.ps1'
 $Hash = (Get-FileHash -LiteralPath (Join-Path $Root 'Dockerfile.gateway')).Hash
 $Digest = 'sha256:' + ('a' * 64)
-$Tag = 'dockerlocal-gateway:node-26.13.1-r2'
+$Tag = 'dockerlocal-gateway:node-26.15.0-r3'
+if (-not (Select-String -LiteralPath (Join-Path $Root 'compose.public.yaml') -SimpleMatch "image: $Tag" -Quiet) -or
+    -not (Select-String -LiteralPath (Join-Path $Root 'rust/gateway_check.py') -SimpleMatch "GATEWAY_IMAGE = `"$Tag`"" -Quiet)) {
+    throw 'Gateway build, Compose, and runtime checks must use the same local-only tag.'
+}
 # A shared mutable fixture avoids script-scope shadowing when the real builder
 # runs in a child script scope. Mimic native exit status in the caller's scope.
 $SourceRevision = 'e' * 40

@@ -44,7 +44,7 @@ services:
     restart: unless-stopped
 
   gateway:
-    image: dockerlocal-gateway:node-26.13.1-r2
+    image: dockerlocal-gateway:node-26.15.0-r3
     container_name: dockerlocal-gateway
     command: ["node", "/app/gateway.mjs"]
     user: node
