@@ -209,7 +209,7 @@ host maintenance runner, port registry and runtime supervisor.
 Read-only inspection:
 
 - `containers_list`
-- `container_inspect` — includes the configured container user for privilege audits without exposing environment variables or command lines
+- `container_inspect` — includes the configured container user and `state.oom_killed` (`true`/`false` only when Docker supplies a Boolean, otherwise `null`), without exposing environment variables or command lines
 - `container_logs`
 - `container_stats`
 - `compose_status`
@@ -220,7 +220,7 @@ Read-only inspection:
 - Image audits compare the actual platform manifest against the configured image's manifest list on the containerd store, with legacy image-ID comparison only when appropriate. `local_image_identity_unknown` and `usage_unknown_by` distinguish missing evidence from confirmed drift or unused images. Explicit cleanup also blocks unknown usage and protects rollback tags.
 - `maintenance_job_status`
 - `maintenance_runner_status`
-- `port_registry_status` — persistent host MCP port reservations plus listeners in the managed range that are not registered. `maintenance_runner_status(include_host_checks=true)` combines this with runner health and fixed-drive capacity, with separate results for disk and ports.
+- `port_registry_status` — persistent host MCP port reservations plus listeners in the managed range that are not registered. `maintenance_runner_status(include_host_checks=true)` combines this with runner health and fixed-drive capacity, with separate results for disk, ports and fixed Trade Alert status.
 - `dev_maintenance_status` — summary of the newest weekly Windows dev-toolchain report (`dev-maintenance.ps1`, see [docs/dev-maintenance.md](docs/dev-maintenance.md)): run time and age, updates done, available, deferred and awaiting approval, errors, verification and the next scheduled run. No arguments; the runner reads one fixed folder and returns validated fields only, never paths or notes.
 
 Narrow maintenance:
@@ -314,6 +314,19 @@ deployment workflow. `scheduled_task_status(task="trade-spine")` returns its
 state, last result, last and next run times, and the report header and mtime
 when available. The runner reads the fixed daily report under its user
 profile. The `trade-spine` alias and the configured report task are read-only.
+
+## Trade Alert status (read-only)
+
+`maintenance_runner_status(include_host_checks=true)` includes a separate
+`trade_alert` result for the runner's current interactive Windows user.
+The host runner checks only the fixed Trade Alert Startup shortcut and the
+current user's matching `pythonw.exe -m trade_alert` processes, without
+accepting any path, executable, command or process filter from the client.
+It returns startup status, process status, matching process count (null if
+unverified), and measurement time. Process presence is not feed or application
+health; an inaccessible or non-interactive process check is unknown.
+No process start/stop/restart, shortcut changes, general process listing,
+command lines, paths or identities are exposed.
 
 ## Host disk capacity (read-only)
 
