@@ -256,7 +256,7 @@ Write-Output 'REVIEWED_RUNTIME_GATE_FIXTURES_OK'
     $script:LegacyPresent = $true
     $Blocked = $false
     try { [void](Remove-RetiredFirecrawlQueueAliases -Config $Cfg -Root $FixtureRoot) } catch { $Blocked = $true }
-    if (-not $Blocked -or $Cfg.PSObject.Properties.Count -lt 3) { throw 'Legacy queue presence must prevent removal.' }
+    if (-not $Blocked -or @($Cfg.PSObject.Properties.Name).Count -ne 3) { throw 'Legacy queue presence must prevent removal.' }
     $script:LegacyPresent = $false
     $script:BadMarker = $true
     $Blocked = $false
