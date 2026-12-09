@@ -1249,6 +1249,76 @@ function Get-TradeSpineDailyStatus {
     return $State
 }
 
+# Fixed, read-only status for the current runner user's Trade Alert autostart.
+# Never return shortcut contents, process arguments, paths, PIDs or identities.
+function Get-TradeAlertStartupStatus {
+    try {
+        $Startup = [Environment]::GetFolderPath("Startup")
+        if ($Startup -notmatch '^[A-Za-z]:\\') { return "unknown" }
+        $Item = Get-Item -LiteralPath (Join-Path $Startup "Trade Alert.lnk") -Force -ErrorAction Stop
+        if ($Item.PSIsContainer -or ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $Item.LinkType -eq "HardLink") {
+            return "invalid"
+        }
+        $Shell = New-Object -ComObject WScript.Shell
+        $Shortcut = $Shell.CreateShortcut($Item.FullName)
+        if ([string]$Shortcut.TargetPath -notmatch '^[A-Za-z]:\\.*\\\.venv\\Scripts\\pythonw\.exe\z' -or
+            [string]$Shortcut.Arguments -notmatch '\A\s*-m\s+trade_alert\s*\z') {
+            return "invalid"
+        }
+        return "configured"
+    }
+    catch [System.Management.Automation.ItemNotFoundException] { return "missing" }
+    catch { return "unknown" }
+}
+
+function Get-TradeAlertProcessStatus {
+    param([int]$SessionId, [string]$OwnerSid)
+
+    $Unknown = @{ process_status = "unknown"; process_count = $null }
+    if ($SessionId -le 0 -or [string]::IsNullOrWhiteSpace($OwnerSid)) { return $Unknown }
+    try {
+        # The filter and returned properties are fixed; only the trusted local
+        # session number varies. Nothing from this query is sent to the client.
+        $Candidates = @(Get-CimInstance -ClassName Win32_Process -Filter "Name = 'pythonw.exe' AND SessionId = $SessionId AND CommandLine LIKE '%trade_alert%'" -Property Name,ProcessId,CommandLine,SessionId -ErrorAction Stop)
+        $Count = 0
+        $Uncertain = $false
+        foreach ($Process in $Candidates) {
+            if ($Process.Name -ne "pythonw.exe" -or $Process.SessionId -ne $SessionId) { continue }
+            if ([string]$Process.CommandLine -notmatch '\A\s*(?:"[^"]*\\pythonw\.exe"|[^\s"]*pythonw(?:\.exe)?)\s+-m\s+trade_alert\s*\z') {
+                continue
+            }
+            try {
+                $Owner = Invoke-CimMethod -InputObject $Process -MethodName GetOwnerSid -ErrorAction Stop
+                if ($Owner.ReturnValue -ne 0 -or [string]::IsNullOrWhiteSpace([string]$Owner.Sid)) {
+                    $Uncertain = $true
+                } elseif ([string]$Owner.Sid -eq $OwnerSid) {
+                    $Count++
+                }
+            } catch { $Uncertain = $true }
+        }
+        return @{
+            process_status = if ($Count -gt 0) { "running" } elseif ($Uncertain) { "unknown" } else { "not_running" }
+            process_count = if ($Uncertain) { $null } else { $Count }
+        }
+    }
+    catch { return $Unknown }
+}
+
+function Get-TradeAlertStatus {
+    $Process = @{ process_status = "unknown"; process_count = $null }
+    try {
+        $SessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
+        $OwnerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $Process = Get-TradeAlertProcessStatus -SessionId $SessionId -OwnerSid $OwnerSid
+    } catch {}
+    return @{
+        startup_status = Get-TradeAlertStartupStatus
+        process_status = $Process.process_status
+        process_count = $Process.process_count
+        measured_unix = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    }
+}
+
 function Wait-ScheduledTaskNotRunning {
     param([Parameter(Mandatory)][string]$Alias,[int]$TimeoutSeconds = 10)
     $Deadline = (Get-Date).AddSeconds($TimeoutSeconds)
@@ -2176,6 +2246,45 @@ $null = $DefinitelyUnsetVariable
         }
         if ((Get-DevMaintenanceStatus -ReportDir $DevDir -Now $DevNow.AddDays(10)).report_status -ne "stale") { throw "Old DevToolMaintenance report was not reported as stale." }
 
+        # The process probe must classify only the fixed module and current owner.
+        & {
+            $TradeAlertRows = @(
+                [pscustomobject]@{ Name="pythonw.exe"; SessionId=7; ProcessId=1; CommandLine='"C:\example\.venv\Scripts\pythonw.exe" -m trade_alert' },
+                [pscustomobject]@{ Name="pythonw.exe"; SessionId=7; ProcessId=2; CommandLine='"C:\example\.venv\Scripts\pythonw.exe" -m trade_alert_backup' },
+                [pscustomobject]@{ Name="pythonw.exe"; SessionId=7; ProcessId=3; CommandLine='"C:\other\pythonw.exe" -m trade_alert' },
+                [pscustomobject]@{ Name="pythonw.exe"; SessionId=8; ProcessId=4; CommandLine='"C:\other\pythonw.exe" -m trade_alert' }
+            )
+            function Get-CimInstance {
+                param($ClassName, $Filter, $Property, $ErrorAction)
+                if ($ClassName -ne "Win32_Process" -or $Filter -ne "Name = 'pythonw.exe' AND SessionId = 7 AND CommandLine LIKE '%trade_alert%'") {
+                    throw "Trade Alert process query widened."
+                }
+                return $TradeAlertRows
+            }
+            function Invoke-CimMethod {
+                param($InputObject, $MethodName, $ErrorAction)
+                if ($MethodName -ne "GetOwnerSid") { throw "Unexpected process method." }
+                return @{ ReturnValue=0; Sid=$(if ($InputObject.ProcessId -eq 1) { "test-owner" } else { "other-owner" }) }
+            }
+            $Probe = Get-TradeAlertProcessStatus -SessionId 7 -OwnerSid "test-owner"
+            if ($Probe.process_status -ne "running" -or $Probe.process_count -ne 1 -or $Probe.Keys.Count -ne 2) {
+                throw "Trade Alert read-only process projection regression."
+            }
+            $TradeAlertRows = @($TradeAlertRows[1], $TradeAlertRows[2])
+            $Probe = Get-TradeAlertProcessStatus -SessionId 7 -OwnerSid "test-owner"
+            if ($Probe.process_status -ne "not_running" -or $Probe.process_count -ne 0) {
+                throw "Unrelated Trade Alert process was counted."
+            }
+            function Invoke-CimMethod { throw "Owner lookup unavailable." }
+            $Probe = Get-TradeAlertProcessStatus -SessionId 7 -OwnerSid "test-owner"
+            if ($Probe.process_status -ne "unknown" -or $null -ne $Probe.process_count) {
+                throw "Unverifiable Trade Alert owner must remain unknown."
+            }
+            if ((Get-TradeAlertProcessStatus -SessionId 0 -OwnerSid "test-owner").process_status -ne "unknown") {
+                throw "Non-interactive session must not claim Trade Alert is stopped."
+            }
+        }
+
         & {
             $TradeSpineDailyTaskName = "ExampleDailyReport"
             $HostScheduledTasks = @{
@@ -2475,6 +2584,7 @@ try {
                     "repo_pull_ff",
                     "port_registry_status",
                     "scheduled_task_status",
+                    "trade_alert_status",
                     "scheduled_task_control",
                     "host_disk_usage",
                     "dev_maintenance_status",
@@ -2554,6 +2664,18 @@ try {
                     foreach ($Key in $State.Keys) { $StatusResult[$Key] = $State[$Key] }
                     Write-JsonAtomic -Path (Join-Path $Results "$JobId.json") -Value $StatusResult
                 }
+                elseif ($Action -eq "trade_alert_status") {
+                    if ($Job.PSObject.Properties.Name | Where-Object { $_ -notin @("job_id", "created_unix", "action") }) {
+                        throw "Unexpected Trade Alert status request field."
+                    }
+                    $State = Get-TradeAlertStatus
+                    Write-JsonAtomic -Path (Join-Path $Results "$JobId.json") -Value @{
+                        job_id=$JobId; status="succeeded"; started_unix=$Started
+                        finished_unix=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+                        startup_status=$State.startup_status; process_status=$State.process_status
+                        process_count=$State.process_count; measured_unix=$State.measured_unix
+                    }
+                }
                 elseif ($Action -eq "scheduled_task_control") {
                     $Run = Invoke-AllowlistedScheduledTaskControl -Alias ([string]$Job.task) -Operation ([string]$Job.operation)
                     Write-JsonAtomic -Path (Join-Path $Results "$JobId.json") -Value @{
@@ -2624,7 +2746,7 @@ try {
                     Write-JsonAtomic -Path (Join-Path $Results "$JobId.json") -Value @{
                         job_id=$JobId; status="failed"
                         finished_unix=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-                        error=$_.Exception.Message
+                        error=$(if ($Action -eq "trade_alert_status") { "Trade Alert status check failed." } else { $_.Exception.Message })
                     }
                 }
             }
