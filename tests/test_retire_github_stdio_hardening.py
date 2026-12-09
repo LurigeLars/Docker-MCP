@@ -41,10 +41,9 @@ class RetireOldGithubStdioHardening(unittest.TestCase):
         self.assertNotIn("gateway.env", SCRIPT)
         self.assertIn("GITHUB_OLD_STDIO_RETIRED", SCRIPT)
 
-    def test_existing_fixed_allowlist_executes_reviewed_source_only(self):
-        self.assertIn("retire-unused-github-stdio.ps1", PROMOTION)
-        self.assertIn("Require-File $RetireScript", PROMOTION)
-        self.assertIn("& $RetireScript", PROMOTION)
+    def test_historical_migration_is_not_part_of_routine_promotion(self):
+        self.assertNotIn("retire-unused-github-stdio.ps1", PROMOTION)
+        self.assertNotIn("& $RetireScript", PROMOTION)
         self.assertIn("Enable-ReviewedFirecrawlPlaywrightActions", PROMOTION)
 
 
