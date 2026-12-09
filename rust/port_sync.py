@@ -42,7 +42,7 @@ HELPERS = (
     "_container", "_image", "_project", "_maintenance_alias", "_api", "_json", "_quote", "_redact",
     "_decode_logs", "_bytes_human", "_normalize_image_ref", "_repo_from_tag", "_write_job", "_read_job",
     "_runner_request", "_compact_runner_request", "_runner_heartbeat", "_port_registry_status",
-    "_host_disk_usage", "_audit_inventory", "_image_identity_match", "_deployment_audit", "_image_usage_audit",
+    "_host_disk_usage", "_trade_alert_status", "_audit_inventory", "_image_identity_match", "_deployment_audit", "_image_usage_audit",
     "_read_runtime_secret", "_assert_scout_image_size", "_scout",
 )
 CONSTANTS = (
