@@ -1,11 +1,22 @@
 # Fixed-target runtime promotion for three source/runtime-diverged MCP projects.
 # The host allowlist controls which -Target value the remote client can invoke.
 [CmdletBinding()]
-param([Parameter(Mandatory)][ValidateSet('GitHub','Edge','DockerLocal')][string]$Target)
+param(
+    [Parameter(Mandatory)][ValidateSet('GitHub','Edge','DockerLocal')][string]$Target,
+    [switch]$GatewayOnly,
+    [string]$ExpectedGatewayImageId
+)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if (-not $IsWindows -or -not $env:LOCALAPPDATA) { throw 'Windows runtime required.' }
+if ($GatewayOnly) {
+    if ($Target -cne 'DockerLocal' -or $ExpectedGatewayImageId -cnotmatch '^sha256:[0-9a-f]{64}$') {
+        throw 'Gateway-only promotion requires DockerLocal and an exact reviewed image ID.'
+    }
+} elseif ($ExpectedGatewayImageId) {
+    throw 'ExpectedGatewayImageId applies only to gateway-only promotion.'
+}
 
 $SourceRoot = [IO.Path]::GetFullPath($PSScriptRoot)
 $LocalRoot = Join-Path $env:LOCALAPPDATA 'DockerLocalMCP'
@@ -584,18 +595,26 @@ switch ($Target) {
         $SourceText = Get-Content -LiteralPath $SrcCompose -Raw
         $Wanted = [regex]::Match($SourceText,'(?m)^    image: (dockerlocal-gateway:node-[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+)\s*$').Groups[1].Value
         if (-not $Wanted) { throw 'Expected reviewed Node gateway image not found.' }
+        if ($GatewayOnly) {
+            $LocalImage = [string](& docker image inspect --format '{{.Id}}' $Wanted)
+            if ($LASTEXITCODE -ne 0 -or $LocalImage -cne $ExpectedGatewayImageId) {
+                throw 'The local versioned tag does not match the approved gateway image.'
+            }
+        }
         $Current = Get-Content -LiteralPath $Compose -Raw
-        $Pattern = '(?m)^    image: (?:node:[0-9]+\.[0-9]+\.[0-9]+-alpine|dockerlocal-gateway:node-[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+)\s*$'
+        $Pattern = '(?m)^    image: (?:node:[0-9]+\.[0-9]+\.[0-9]+-alpine|dockerlocal-gateway:node-[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+)(?=[ \t]*\r?$)'
         if ([regex]::Matches($Current,$Pattern).Count -ne 1) { throw 'Expected exactly one Node gateway image line.' }
         $Updated = [regex]::Replace($Current,$Pattern,"    image: $Wanted")
-        $RunningGateway = @(& docker inspect --format '{{.Config.Image}}|{{.State.Running}}' dockerlocal-gateway)
+        $RunningGateway = @(& docker inspect --format '{{.Config.Image}}|{{.State.Running}}|{{.Image}}' dockerlocal-gateway)
         if ($LASTEXITCODE -ne 0 -or $RunningGateway.Count -ne 1) {
             throw 'Existing DockerLocal gateway metadata unavailable.'
         }
         $CodeMatches = ((Get-FileHash -LiteralPath $SrcGateway -Algorithm SHA256).Hash -ceq
                         (Get-FileHash -LiteralPath $Gateway -Algorithm SHA256).Hash)
+        $RunningTag, $Running, $RunningImageId = $RunningGateway[0] -split '\|', 3
         $NeedsGatewayUpdate = ($Current -cne $Updated -or -not $CodeMatches -or
-                               $RunningGateway[0] -cne "$Wanted|true")
+                               $RunningTag -cne $Wanted -or $Running -cne 'true' -or
+                               ($GatewayOnly -and $RunningImageId -cne $ExpectedGatewayImageId))
         if ($NeedsGatewayUpdate) {
             $Builder = Join-Path $SourceRoot 'build-gateway-runtime.ps1'
             Require-File $Builder
@@ -603,6 +622,9 @@ switch ($Target) {
             if (-not $?) { throw 'Reviewed gateway build failed.' }
             $Candidate = [string](& docker image inspect --format '{{.Id}}' $Wanted)
             if ($LASTEXITCODE -ne 0 -or $Candidate -cnotmatch '^sha256:[0-9a-f]{64}$') { throw 'Reviewed gateway identity unavailable.' }
+            if ($GatewayOnly -and $Candidate -cne $ExpectedGatewayImageId) {
+                throw 'The gateway candidate changed during security review.'
+            }
             $EnvHash = (Get-FileHash -LiteralPath (Join-Path $Runtime 'public\gateway.env')).Hash
             $BackendId = [string](& docker inspect --format '{{.Id}}' dockerlocal-mcp-http)
             if ($LASTEXITCODE -ne 0 -or $BackendId -cnotmatch '^[0-9a-f]{64}$') { throw 'Backend identity unavailable.' }
@@ -648,7 +670,9 @@ switch ($Target) {
         } else {
             Write-Output "DOCKERLOCAL_GATEWAY_ALREADY_CURRENT $Wanted"
         }
-        Refresh-InstalledMaintenanceRunner
-        Enable-ReviewedFirecrawlPlaywrightActions
+        if (-not $GatewayOnly) {
+            Refresh-InstalledMaintenanceRunner
+            Enable-ReviewedFirecrawlPlaywrightActions
+        }
     }
 }
