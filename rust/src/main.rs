@@ -100,6 +100,7 @@ fn inspect_projection(raw: &Value) -> Value {
             "status": get(state, "Status"), "running": get(state, "Running"), "paused": get(state, "Paused"),
             "restarting": get(state, "Restarting"), "started_at": get(state, "StartedAt"),
             "finished_at": get(state, "FinishedAt"), "exit_code": get(state, "ExitCode"),
+            "oom_killed": get(state, "OOMKilled").as_bool(),
             "health": get(get(state, "Health"), "Status"),
         },
         "restart_policy": get(get(host, "RestartPolicy"), "Name"),
@@ -173,6 +174,7 @@ const TASK_STATUS_FIELDS: &[&str] = &[
 ];
 const TASK_CONTROL_FIELDS: &[&str] = &["action", "task", "operation", "before_state", "after_state", "last_task_result"];
 const DISK_FIELDS: &[&str] = &["measurement_status", "measured_unix", "drives"];
+const TRADE_ALERT_FIELDS: &[&str] = &["startup_status", "process_status", "process_count", "measured_unix"];
 const DEV_MAINTENANCE_FIELDS: &[&str] = &[
     "report_status", "reason", "report_mode", "started", "finished", "age_hours", "run_status",
     "agent_state", "updated", "available", "deferred", "failed", "needs_approval", "errors",
@@ -555,16 +557,17 @@ impl DockerLocal {
         runner(json!({"action": "dev_maintenance_status"}), DEV_MAINTENANCE_FIELDS, 12.0).await
     }
 
-    #[tool(description = "Read runner health and optionally disk capacity and MCP port registry, each with its own status.",
+    #[tool(description = "Read runner health and optionally disk capacity, MCP port registry and fixed read-only Trade Alert status, each with its own status.",
            annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
     async fn maintenance_runner_status(&self, Parameters(a): Parameters<RunnerStatusArgs>) -> Result<CallToolResult, String> {
         let text = blocking(move || {
             let dir = control::control_dir();
             let mut payload = control::runner_heartbeat(&dir);
             if a.include_host_checks {
-                let checks: [(&str, Value, &[&str]); 2] = [
+                let checks: [(&str, Value, &[&str]); 3] = [
                     ("disk", json!({"action": "host_disk_usage"}), DISK_FIELDS),
                     ("ports", json!({"action": "port_registry_status"}), PORT_FIELDS),
+                    ("trade_alert", json!({"action": "trade_alert_status"}), TRADE_ALERT_FIELDS),
                 ];
                 for (name, request, fields) in checks {
                     let result = control::compact_request(&dir, request, fields, 12.0)
@@ -802,6 +805,18 @@ mod tests {
         let text = out.to_string();
         assert!(!text.contains("must-not-leak") && !text.contains("server.js") && !text.contains("label-secret"));
         assert_eq!(inspect_projection(&raw(json!({"Image": "redis", "User": ""})))["configured_user"], json!(""));
+    }
+
+    #[test]
+    fn inspect_preserves_only_boolean_oom_state() {
+        let mut input = raw(json!({"Image": "example:latest"}));
+        assert!(inspect_projection(&input)["state"]["oom_killed"].is_null());
+        for v in [true, false] {
+            input["State"]["OOMKilled"] = json!(v);
+            assert_eq!(inspect_projection(&input)["state"]["oom_killed"], json!(v));
+        }
+        input["State"]["OOMKilled"] = json!("invalid");
+        assert!(inspect_projection(&input)["state"]["oom_killed"].is_null());
     }
 
     #[test]

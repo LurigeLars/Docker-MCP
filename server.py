@@ -412,6 +412,7 @@ def container_inspect(container: str) -> dict[str, Any]:
             "started_at": state.get("StartedAt"),
             "finished_at": state.get("FinishedAt"),
             "exit_code": state.get("ExitCode"),
+            "oom_killed": state.get("OOMKilled") if isinstance(state.get("OOMKilled"), bool) else None,
             "health": health.get("Status"),
         },
         "restart_policy": (host.get("RestartPolicy") or {}).get("Name"),
@@ -1107,12 +1108,20 @@ def dev_maintenance_status():
     )
 
 
+def _trade_alert_status():
+    return _compact_runner_request(
+        {"action": "trade_alert_status"},
+        ("startup_status", "process_status", "process_count", "measured_unix"),
+        timeout_seconds=12.0,
+    )
+
+
 @mcp.tool(annotations=READ_ONLY)
 def maintenance_runner_status(include_host_checks: bool = False):
-    """Read runner health and optionally disk capacity and MCP port registry, each with its own status."""
+    """Read runner health and optionally disk capacity, MCP port registry and fixed read-only Trade Alert status, each with its own status."""
     payload = _runner_heartbeat()
     if include_host_checks:
-        for name, read in (("disk", _host_disk_usage), ("ports", _port_registry_status)):
+        for name, read in (("disk", _host_disk_usage), ("ports", _port_registry_status), ("trade_alert", _trade_alert_status)):
             try:
                 result = json.loads(read())
                 result.pop("error", None)
