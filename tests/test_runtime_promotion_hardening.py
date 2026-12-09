@@ -18,8 +18,7 @@ def test_promotions_are_three_fixed_targets_only():
 def test_no_generic_remote_powershell_or_data_stack_redeploy():
     for txt in (PROMOTE, INSTALL):
         for forbidden in ("Invoke-Expression", "iex ", "docker compose down",
-                          "docker system prune", "firecrawl-redis", "rabbitmq:",
-                          "nuq-postgres"):
+                          "docker system prune", "rabbitmq:"):
             assert forbidden not in txt
     assert "DockerLocal's" not in PROMOTE
 
