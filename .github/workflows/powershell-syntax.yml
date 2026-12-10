@@ -105,6 +105,10 @@ jobs:
         shell: pwsh
         run: ./tests/gateway-runtime-build.test.ps1
 
+      - name: Replay Runtime Supervisor recovery decisions offline
+        shell: pwsh
+        run: ./tests/runtime-supervisor-replay.test.ps1
+
       - name: Verify maintenance runner stays hidden
         shell: pwsh
         run: |
