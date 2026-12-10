@@ -278,7 +278,7 @@ class DeploymentAuditComposeDriftTests(unittest.TestCase):
             def docker_api(method, path, *, query=None):
                 if path == "/dockerlocal/runtime-source-drift":
                     return {"status": "ok"}
-                if path == f"/images/{server._quote(manifest)}/json":
+                if path in {f"/images/{server._quote(digest)}/json" for digest in (manifest, config)}:
                     raise RuntimeError("404")
                 self.assertEqual(path, f"/images/{server._quote(old_index)}/json")
                 self.assertEqual(json.loads(query["platform"]), {"os": "linux", "architecture": "amd64"})
@@ -298,6 +298,8 @@ class DeploymentAuditComposeDriftTests(unittest.TestCase):
         for result in (audit(other_manifest, images), audit(manifest, images[1:])):
             self.assertEqual(result["image_provenance"][0]["status"], "unavailable")
             self.assertIsNone(result["image_provenance"][0]["revision"])
+        inspect["Image"] = old_index
+        self.assertEqual(audit(manifest, images[1:])["image_provenance"][0]["revision"], revision)
 
     def test_dockerlocal_build_uses_reviewed_source_head(self):
         from pathlib import Path

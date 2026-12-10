@@ -12,6 +12,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from itertools import chain
 from pathlib import Path
 from typing import Any, Literal
 
@@ -560,15 +561,17 @@ def _inspect_running_image(image_id, descriptor, images):
     if not manifest or not platform.get("os") or not platform.get("architecture"):
         return None
     selector = {key: platform[key] for key in ("os", "architecture", "variant") if platform.get(key)}
-    for candidate in images:
-        candidate_id = candidate.get("Id") or ""
-        if candidate_id != manifest and re.fullmatch(r"sha256:[0-9a-f]{64}", candidate_id) and any(
-            entry.get("ID") == manifest for entry in candidate.get("Manifests") or []
-        ):
-            image = _json("GET", f"/images/{_quote(candidate_id)}/json", query={"platform": json.dumps(selector)}) or {}
-            if image.get("Id") == manifest and (image.get("Descriptor") or {}).get("digest") == manifest:
-                return image if not _is_image_index(image) else None
-            return None
+    candidates = (
+        candidate.get("Id") or "" for candidate in images
+        if any(entry.get("ID") == manifest for entry in candidate.get("Manifests") or [])
+    )
+    target_id = next((digest for digest in chain(candidates, (image_id,))
+                      if digest != manifest and re.fullmatch(r"sha256:[0-9a-f]{64}", digest)), None)
+    if target_id is None:
+        return None
+    image = _json("GET", f"/images/{_quote(target_id)}/json", query={"platform": json.dumps(selector)}) or {}
+    if image.get("Id") == manifest and (image.get("Descriptor") or {}).get("digest") == manifest and not _is_image_index(image):
+        return image
     return None
 
 

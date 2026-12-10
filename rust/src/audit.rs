@@ -142,11 +142,12 @@ fn inspect_running_image(
     if let Some(variant) = get(platform, "variant").as_str().filter(|v| !v.is_empty()) {
         selector["variant"] = json!(variant);
     }
-    let image = images.iter().find(|image| {
-        get(image, "Id").as_str().is_some_and(|id| id != manifest && SHA256_ID.is_match(id))
-            && list(get(image, "Manifests")).iter().any(|entry| get(entry, "ID") == manifest)
-    })?;
-    let id = get(image, "Id").as_str()?;
+    // A previous target can remain inspectable by ID after it disappears from the tagged inventory.
+    let id = images.iter().filter(|image| {
+        list(get(image, "Manifests")).iter().any(|entry| get(entry, "ID") == manifest)
+    }).filter_map(|image| get(image, "Id").as_str())
+        .chain(std::iter::once(image_id))
+        .find(|id| *id != manifest && SHA256_ID.is_match(id))?;
     let raw = fetch(&format!("/images/{}/json?platform={}", quote(id), qs(&selector.to_string()))).ok()?;
 
     // An ignored selector, default platform or another variant must never supply the labels.
@@ -729,6 +730,9 @@ mod tests {
             if path == format!("/images/{}/json", quote(&manifest)) {
                 return Err("404".into());
             }
+            if path.starts_with(&format!("/images/{}/json?", quote(&config))) {
+                return Err("404".into());
+            }
             assert_eq!(path, format!("/images/{}/json?platform={}", quote(&index),
                 qs(r#"{"os":"linux","architecture":"amd64"}"#)));
             Ok(json!({"Id": selected, "Descriptor": {"digest": selected}, "Config": {"Labels": {
@@ -754,6 +758,8 @@ mod tests {
         let missing = audit(&inventory, &manifest);
         assert_eq!(missing["image_provenance"][0]["status"], "unavailable");
         assert!(missing["image_provenance"][0]["revision"].is_null());
+        inventory.inspections.get_mut("c1").unwrap()["Image"] = json!(index);
+        assert_eq!(audit(&inventory, &manifest)["image_provenance"][0]["revision"], revision);
     }
 
     #[test]
