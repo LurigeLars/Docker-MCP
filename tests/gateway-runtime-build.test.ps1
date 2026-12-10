@@ -119,4 +119,61 @@ try { Wait-DockerLocalGatewayReady } catch {
     $Blocked=$true
 }
 if (-not $Blocked -or $Readiness.Attempts -ne 30) { throw 'Persistent readiness failure was not bounded.' }
+
+# Exercise the exact local promotion guard without touching Docker or the real runtime.
+$Promotion = Join-Path $Root 'promote-mcp-runtime.ps1'
+$LocalAppDataBefore = $env:LOCALAPPDATA
+$FixtureAppData = Join-Path ([IO.Path]::GetTempPath()) ('gateway-promotion-' + [guid]::NewGuid().ToString('N'))
+try {
+    $env:LOCALAPPDATA = $FixtureAppData
+    $FixtureRuntime = Join-Path $FixtureAppData 'DockerLocalMCP/containerized'
+    $FixturePublic = Join-Path $FixtureRuntime 'public'
+    $FixtureGateway = Join-Path $FixturePublic 'gateway'
+    New-Item -ItemType Directory -Path $FixtureGateway -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $Root 'compose.public.yaml') -Destination $FixtureRuntime
+    Copy-Item -LiteralPath (Join-Path $Root 'public/gateway/gateway.mjs') -Destination $FixtureGateway
+    Set-Content -LiteralPath (Join-Path $FixturePublic 'gateway.env') -Value '# Synthetic fixture'
+
+    function git {
+        Set-Variable -Name LASTEXITCODE -Value 0 -Scope 1
+        switch ($args[2]) {
+            'rev-parse' { return $Root }
+            'remote' { return 'https://github.com/LurigeLars/Docker-MCP.git' }
+            'branch' { return 'main' }
+            'status' { return }
+            default { throw 'Unexpected Git command during gateway promotion.' }
+        }
+    }
+    function docker {
+        Set-Variable -Name LASTEXITCODE -Value 0 -Scope 1
+        if (($args -join '|') -ceq "image|inspect|--format|{{.Id}}|$Tag") { return $Digest }
+        if (($args -join '|') -ceq 'inspect|--format|{{.Config.Image}}|{{.State.Running}}|{{.Image}}|dockerlocal-gateway') {
+            return "$Tag|true|$Digest"
+        }
+        throw 'Unexpected Docker command during gateway-only fixture.'
+    }
+    foreach ($Case in @(
+        @{Target='Edge'; Id=$Digest; Error='*requires DockerLocal*'},
+        @{Target='DockerLocal'; Id='invalid'; Error='*exact reviewed image ID*'},
+        @{Target='DockerLocal'; Id=('sha256:' + ('b' * 64)); Error='*does not match the approved gateway image*'}
+    )) {
+        $Blocked = $false
+        try { & $Promotion -Target $Case.Target -GatewayOnly -ExpectedGatewayImageId $Case.Id | Out-Null }
+        catch {
+            if ($_.Exception.Message -notlike $Case.Error) { throw }
+            $Blocked = $true
+        }
+        if (-not $Blocked) { throw 'Unapproved gateway promotion accepted.' }
+    }
+    $Current = @(& $Promotion -Target DockerLocal -GatewayOnly -ExpectedGatewayImageId $Digest)
+    if ($Current.Count -ne 1 -or $Current[0] -cne "DOCKERLOCAL_GATEWAY_ALREADY_CURRENT $Tag") {
+        throw 'Gateway-only promotion must report only gateway status.'
+    }
+} finally {
+    $env:LOCALAPPDATA = $LocalAppDataBefore
+    $ResolvedFixture = Resolve-Path -LiteralPath $FixtureAppData -ErrorAction SilentlyContinue
+    if ($ResolvedFixture -and $ResolvedFixture.Path -ceq $FixtureAppData) {
+        Remove-Item -LiteralPath $ResolvedFixture.Path -Recurse -Force
+    }
+}
 Write-Output 'GATEWAY_RUNTIME_BUILD_FIXTURES_OK'
