@@ -1,6 +1,7 @@
 import base64
 import json
 import unittest.mock
+import urllib.parse
 
 import proxy
 
@@ -9,6 +10,23 @@ IMAGE_ID = "sha256:" + ("a" * 64)
 
 
 class ProxyPolicyTests(unittest.TestCase):
+    def test_platform_inspect_is_read_only_scoped_to_immutable_image_ids(self):
+        def query(platform):
+            return urllib.parse.urlencode({"platform": json.dumps(platform)})
+
+        platform = {"os": "linux", "architecture": "arm64", "variant": "v8"}
+        path = f"/images/{IMAGE_ID}/json"
+        target = f"{path}?{query(platform)}"
+        self.assertTrue(proxy.allowed("GET", target))
+        self.assertTrue(proxy.allowed("GET", target.replace("sha256:", "sha256%3A")))
+        self.assertFalse(proxy.allowed("POST", target))
+        self.assertFalse(proxy.allowed("GET", target.replace(IMAGE_ID, "example:latest")))
+        self.assertFalse(proxy.allowed("GET", target + "&all=1"))
+        self.assertFalse(proxy.allowed("GET", target + "&" + query(platform)))
+        for invalid in ("linux/arm64", {"os": "linux"}, {**platform, "architecture": ["arm64"]},
+                        {**platform, "os": "../linux"}, {**platform, "os.features": ["feature"]}):
+            self.assertFalse(proxy.allowed("GET", f"{path}?{query(invalid)}"))
+
     def test_scout_inspect_keeps_the_existing_proxy_boundary(self):
         namespaced = "/v1.54/images/example/package:1.0/json"
         immutable = f"/v1.54/images/{IMAGE_ID}/json"

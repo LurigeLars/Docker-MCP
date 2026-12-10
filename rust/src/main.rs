@@ -595,7 +595,7 @@ impl DockerLocal {
             let inv = audit::inventory()?;
             let mut payload = audit::deployment_audit(
                 &inv, &audit::desired_state(), &audit::source_audit(), &audit::expected_projects(),
-                &audit::fetch_image, audit::now(),
+                &api_json, audit::now(),
             );
             if a.include_image_usage {
                 payload["image_usage"] = audit::image_usage_audit(&inv);

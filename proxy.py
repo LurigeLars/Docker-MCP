@@ -28,6 +28,7 @@ RULES = [
 IMMUTABLE_IMAGE_ID = re.compile(r"^sha256:[0-9a-f]{64}$")
 CONTAINER_REF = re.compile(r"^(?:[A-Za-z0-9][A-Za-z0-9_.-]{0,127}|[a-fA-F0-9]{12,64})$")
 IMAGE_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@:-]{0,511}$")
+PLATFORM_PART = re.compile(r"[a-z0-9][a-z0-9_.-]{0,31}")
 
 
 def _query(parsed: urllib.parse.SplitResult) -> dict[str, list[str]]:
@@ -55,6 +56,20 @@ def _image_ref(raw: str) -> bool:
     # Reject path-normalization tokens while still allowing normal registry/repo
     # slashes such as ghcr.io/owner/image.
     return all(part not in {"", ".", ".."} for part in decoded.split("/"))
+
+
+def _image_platform(selector: str | None) -> bool:
+    if not selector or len(selector) > 160:
+        return False
+    try:
+        platform = json.loads(selector)
+    except (ValueError, RecursionError):
+        return False
+    return (
+        isinstance(platform, dict)
+        and set(platform) in ({"os", "architecture"}, {"os", "architecture", "variant"})
+        and all(isinstance(part, str) and PLATFORM_PART.fullmatch(part) for part in platform.values())
+    )
 
 
 class UnixHTTPConnection(http.client.HTTPConnection):
@@ -301,7 +316,14 @@ def _image_identity_match(row, inspect, image):
     container_id = row.get("Id")
     if container_id and any(container_id in ((m.get("ImageData") or {}).get("Containers") or []) for m in manifests):
         return True
-    if manifests or not running_id:
+    index = (image.get("Descriptor") or {}).get("mediaType") in (
+        "application/vnd.oci.image.index.v1+json",
+        "application/vnd.docker.distribution.manifest.list.v2+json",
+    )
+    target_id = index or any(
+        ref.rsplit("@", 1)[-1] == image_id for ref in image.get("RepoDigests") or [] if "@" in ref
+    )
+    if manifests or not running_id or target_id:
         return None
     return False
 
@@ -457,7 +479,14 @@ def allowed(method: str, target: str) -> bool:
         r"^/(?:v\d+\.\d+/)?images/([^/]+)/json$", path
     )
     if method == "GET" and image_inspect:
-        return _no_query(parsed) and _image_ref(image_inspect.group(1))
+        ref = image_inspect.group(1)
+        if _no_query(parsed):
+            return _image_ref(ref)
+        return (
+            IMMUTABLE_IMAGE_ID.fullmatch(urllib.parse.unquote(ref)) is not None
+            and set(query) == {"platform"}
+            and _image_platform(_single(query, "platform"))
+        )
 
     distribution_inspect = re.fullmatch(
         r"^/(?:v\d+\.\d+/)?distribution/([^/]+)/json$", path

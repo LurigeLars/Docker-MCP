@@ -84,6 +84,8 @@ class DeploymentAuditComposeDriftTests(unittest.TestCase):
         self.assertIs(server._image_identity_match(row, inspect, images[0]), False)
         del images[0]["Manifests"]
         self.assertIsNone(server._image_identity_match(row, inspect, images[0]))
+        images[0]["RepoDigests"] = [f"example@{images[0]['Id']}"]
+        self.assertIsNone(server._image_identity_match(row, {}, images[0]))
 
     def test_two_audit_phases_each_share_one_fresh_inventory(self):
         image_id = "sha256:" + ("1" * 64)
@@ -226,7 +228,7 @@ class DeploymentAuditComposeDriftTests(unittest.TestCase):
                     "Image": "dockerlocal-mcp:local", "Labels": {}
                 }}
             if path.startswith("/images/") and path.endswith("/json"):
-                return {"Config": {"Labels": {
+                return {"Id": image_sha, "Config": {"Labels": {
                     "org.opencontainers.image.revision": revision,
                     "org.opencontainers.image.source": "https://github.com/LurigeLars/Docker-MCP",
                     "secret": "NEVER_EXPOSE_ME",
@@ -246,7 +248,7 @@ class DeploymentAuditComposeDriftTests(unittest.TestCase):
 
         def missing_metadata(method, path, **kwargs):
             if path != "/images/json" and path.startswith("/images/") and path.endswith("/json"):
-                return {"Config": {"Labels": {}}}
+                return {"Id": image_sha, "Config": {"Labels": {}}}
             return docker_api(method, path, **kwargs)
         with unittest.mock.patch.object(server, "_json", side_effect=missing_metadata):
             with unittest.mock.patch.object(server, "_runner_request", side_effect=[desired]):
@@ -254,6 +256,48 @@ class DeploymentAuditComposeDriftTests(unittest.TestCase):
         self.assertEqual(payload["image_provenance"][0]["status"], "unknown")
         self.assertIsNone(payload["image_provenance"][0]["revision"])
         self.assertEqual(payload["summary"]["local_images_without_recorded_revision"], 1)
+
+    def test_indexed_image_provenance_uses_exact_manifest_even_when_tag_moves(self):
+        config, manifest, old_index, new_index, other_manifest = [
+            "sha256:" + digit * 64 for digit in "12345"
+        ]
+        revision = "a" * 40
+        row = {"Id": "c" * 64, "Names": ["/mcp"], "Image": "dockerlocal-mcp:local",
+               "ImageID": config, "State": "running"}
+        inspect = {
+            "Image": config,
+            "ImageManifestDescriptor": {"digest": manifest, "platform": {"os": "linux", "architecture": "amd64"}},
+            "Config": {"Labels": {"org.opencontainers.image.revision": "b" * 40}},
+        }
+        images = [
+            {"Id": old_index, "RepoTags": ["dockerlocal-mcp:previous"], "Manifests": [{"ID": manifest}]},
+            {"Id": new_index, "RepoTags": ["dockerlocal-mcp:local"], "Manifests": [{"ID": other_manifest}]},
+        ]
+
+        def audit(selected_manifest, inventory):
+            def docker_api(method, path, *, query=None):
+                if path == "/dockerlocal/runtime-source-drift":
+                    return {"status": "ok"}
+                if path == f"/images/{server._quote(manifest)}/json":
+                    raise RuntimeError("404")
+                self.assertEqual(path, f"/images/{server._quote(old_index)}/json")
+                self.assertEqual(json.loads(query["platform"]), {"os": "linux", "architecture": "amd64"})
+                return {
+                    "Id": selected_manifest, "Descriptor": {"digest": selected_manifest},
+                    "Config": {"Labels": {"org.opencontainers.image.revision": revision,
+                                          "org.opencontainers.image.source": "https://github.com/example/repo"}},
+                }
+
+            with (unittest.mock.patch.object(server, "_json", side_effect=docker_api),
+                  unittest.mock.patch.object(server, "_runner_request", return_value={"status": "succeeded"})):
+                return server._deployment_audit([row], inventory, {row["Id"]: inspect})
+
+        result = audit(manifest, images)
+        self.assertEqual(result["summary"]["local_image_drift"], 1)
+        self.assertEqual(result["image_provenance"][0]["revision"], revision)
+        for result in (audit(other_manifest, images), audit(manifest, images[1:])):
+            self.assertEqual(result["image_provenance"][0]["status"], "unavailable")
+            self.assertIsNone(result["image_provenance"][0]["revision"])
 
     def test_dockerlocal_build_uses_reviewed_source_head(self):
         from pathlib import Path
