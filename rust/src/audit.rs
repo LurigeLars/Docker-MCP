@@ -12,7 +12,7 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use crate::control::{py_int_or_zero, py_str, py_truthy, runner_request};
-use crate::docker::{api_json, get, num, quote};
+use crate::docker::{api_json, get, num, qs, quote};
 use crate::text::bytes_human;
 
 static SHA256_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^sha256:[0-9a-f]{64}$").unwrap());
@@ -42,6 +42,15 @@ fn s(v: &Value) -> String {
 /// Python `x or []` iterated as a list.
 fn list(v: &Value) -> &[Value] {
     v.as_array().map_or(&[], Vec::as_slice)
+}
+
+fn running_manifest<'a>(row: &'a Value, inspect: &'a Value) -> &'a Value {
+    or(get(inspect, "ImageManifestDescriptor"), get(row, "ImageManifestDescriptor"))
+}
+
+fn is_image_index(image: &Value) -> bool {
+    matches!(get(get(image, "Descriptor"), "mediaType").as_str(),
+        Some("application/vnd.oci.image.index.v1+json" | "application/vnd.docker.distribution.manifest.list.v2+json"))
 }
 
 /// `((row.get("Names") or [""])[0] or "").lstrip("/")`.
@@ -75,7 +84,7 @@ pub fn repo_from_tag(tag: &str) -> String {
 fn image_identity_match(row: &Value, inspect: &Value, image: &Value) -> Option<bool> {
     let image_id = s(get(image, "Id"));
     let running_id = s(or(get(inspect, "Image"), get(row, "ImageID")));
-    let descriptor = or(get(inspect, "ImageManifestDescriptor"), get(row, "ImageManifestDescriptor"));
+    let descriptor = running_manifest(row, inspect);
     let manifest = s(get(descriptor, "digest"));
     let manifests = list(get(image, "Manifests"));
     if image_id.is_empty() {
@@ -98,10 +107,52 @@ fn image_identity_match(row: &Value, inspect: &Value, image: &Value) -> Option<b
     }) {
         return Some(true);
     }
-    if !manifests.is_empty() || running_id.is_empty() {
+    // Containerd can expose the target digest even when manifest summaries are absent.
+    let target_id = is_image_index(image) || list(get(image, "RepoDigests")).iter()
+        .any(|r| r.as_str().and_then(|r| r.rsplit_once('@')).is_some_and(|(_, digest)| digest == image_id));
+    if !manifests.is_empty() || running_id.is_empty() || target_id {
         return None;
     }
     Some(false)
+}
+
+fn inspect_running_image(
+    image_id: &str,
+    descriptor: &Value,
+    images: &[Value],
+    fetch: &dyn Fn(&str) -> Result<Value, String>,
+) -> Option<Value> {
+    let manifest = get(descriptor, "digest").as_str().filter(|v| !v.is_empty());
+    let target = manifest.unwrap_or(image_id);
+    if !SHA256_ID.is_match(target) {
+        return None;
+    }
+
+    // A platform manifest may be addressable directly. Older daemons only expose the config ID.
+    if let Ok(raw) = fetch(&format!("/images/{}/json", quote(target)))
+        && get(&raw, "Id") == target && !is_image_index(&raw)
+    {
+        return Some(raw);
+    }
+
+    let manifest = manifest?;
+    let platform = get(descriptor, "platform");
+    let (os, architecture) = (get(platform, "os").as_str()?, get(platform, "architecture").as_str()?);
+    let mut selector = json!({"os": os, "architecture": architecture});
+    if let Some(variant) = get(platform, "variant").as_str().filter(|v| !v.is_empty()) {
+        selector["variant"] = json!(variant);
+    }
+    // A previous target can remain inspectable by ID after it disappears from the tagged inventory.
+    let id = images.iter().filter(|image| {
+        list(get(image, "Manifests")).iter().any(|entry| get(entry, "ID") == manifest)
+    }).filter_map(|image| get(image, "Id").as_str())
+        .chain(std::iter::once(image_id))
+        .find(|id| *id != manifest && SHA256_ID.is_match(id))?;
+    let raw = fetch(&format!("/images/{}/json?platform={}", quote(id), qs(&selector.to_string()))).ok()?;
+
+    // An ignored selector, default platform or another variant must never supply the labels.
+    (get(&raw, "Id") == manifest && get(get(&raw, "Descriptor"), "digest") == manifest
+        && !is_image_index(&raw)).then_some(raw)
 }
 
 pub fn inventory() -> Result<Inventory, String> {
@@ -234,7 +285,7 @@ pub fn deployment_audit(
     let mut image_drift = Vec::new();
     let mut image_identity_unknown = Vec::new();
     let mut config_drift = Vec::new();
-    let mut custom_running_images: BTreeMap<String, String> = BTreeMap::new();
+    let mut custom_running_images = BTreeMap::new();
 
     for row in &inv.rows {
         let labels = get(row, "Labels");
@@ -252,7 +303,9 @@ pub fn deployment_audit(
         let running_image_id = s(or(get(inspect, "Image"), get(row, "ImageID")));
         // Only images built for this local stack, not published third-party images.
         if ["dockerlocal-", "firecrawl-", "influencerresearch-"].iter().any(|p| configured_image.starts_with(p)) {
-            custom_running_images.insert(running_image_id.clone(), configured_image.clone());
+            let descriptor = running_manifest(row, inspect);
+            let manifest = s(get(descriptor, "digest"));
+            custom_running_images.insert((running_image_id.clone(), manifest), (configured_image.clone(), descriptor));
         }
         let running_config_hash = s(get(inspect_labels, "com.docker.compose.config-hash"));
 
@@ -344,14 +397,14 @@ pub fn deployment_audit(
 
     // OCI labels are a recorded build claim, not an attestation; unlabeled stays unknown.
     let mut image_provenance = Vec::new();
-    for (image_id, image) in &custom_running_images {
+    for ((image_id, manifest), (image, descriptor)) in &custom_running_images {
         let mut item = json!({
             "image": image, "image_id": if image_id.is_empty() { Value::Null } else { json!(image_id) },
             "status": "unknown", "source": null, "revision": null,
         });
-        if SHA256_ID.is_match(image_id) {
-            match fetch_image(image_id) {
-                Ok(raw) => {
+        if SHA256_ID.is_match(image_id) || SHA256_ID.is_match(manifest) {
+            match inspect_running_image(image_id, descriptor, &inv.images, fetch_image) {
+                Some(raw) => {
                     let labels = or(get(or(get(&raw, "Config"), &empty), "Labels"), &empty);
                     let revision = s(get(labels, "org.opencontainers.image.revision"));
                     let source = s(get(labels, "org.opencontainers.image.source"));
@@ -361,7 +414,7 @@ pub fn deployment_audit(
                         item["revision"] = json!(revision);
                     }
                 }
-                Err(_) => item["status"] = json!("unavailable"),
+                None => item["status"] = json!("unavailable"),
             }
         }
         image_provenance.push(item);
@@ -478,11 +531,6 @@ pub fn image_usage_audit(inv: &Inventory) -> Value {
             "repository_superseded_hints": candidates.len(),
         },
     })
-}
-
-/// The live image fetch used for provenance.
-pub fn fetch_image(image_id: &str) -> Result<Value, String> {
-    api_json(&format!("/images/{}/json", quote(image_id))).map(|v| if v.is_null() { json!({}) } else { v })
 }
 
 pub fn now() -> i64 {
@@ -650,7 +698,8 @@ mod tests {
         let row = json!([{"Id": "c9", "Names": ["/mcp"], "Image": "dockerlocal-mcp:local", "ImageID": format!("sha256:{}", "b".repeat(64)),
             "State": "running", "Status": "Up", "Labels": {}}]);
         let inv = Inventory { rows: row.as_array().unwrap().clone(), images: vec![], inspections: HashMap::new(), failed: vec![] };
-        let audit = |labels: Value| deployment_audit(&inv, &json!({}), &json!({}), &[], &|_| Ok(json!({"Config": {"Labels": labels.clone()}})), 1);
+        let audit = |labels: Value| deployment_audit(&inv, &json!({}), &json!({}), &[],
+            &|_| Ok(json!({"Id": inv.rows[0]["ImageID"], "Config": {"Labels": labels.clone()}})), 1);
         let recorded = audit(json!({"org.opencontainers.image.revision": "c".repeat(40),
             "org.opencontainers.image.source": "https://github.com/example/repo"}));
         assert_eq!(recorded["image_provenance"][0]["status"], json!("recorded"));
@@ -661,6 +710,64 @@ mod tests {
         ] {
             assert_eq!(audit(labels)["image_provenance"][0]["status"], json!("unknown"));
         }
+    }
+
+    #[test]
+    fn indexed_image_provenance_requires_the_running_platform_manifest() {
+        let [config, manifest, index, newer_index, other_manifest] =
+            ['1', '2', '3', '4', '5'].map(|digit| format!("sha256:{}", digit.to_string().repeat(64)));
+        let revision = "a".repeat(40);
+        let mut inventory = inv();
+        inventory.rows.truncate(1);
+        inventory.inspections.insert("c1".into(), json!({
+            "Image": config, "Config": {"Image": "dockerlocal-mcp:local",
+                "Labels": {"org.opencontainers.image.revision": "b".repeat(40)}},
+            "ImageManifestDescriptor": {"digest": manifest, "platform": {"os": "linux", "architecture": "amd64"}}
+        }));
+        inventory.images = vec![json!({"Id": index, "RepoTags": ["dockerlocal-mcp:local"],
+            "Manifests": [{"ID": manifest}, {"ID": other_manifest}]})];
+        let audit = |inv: &Inventory, selected: &str| deployment_audit(inv, &json!({}), &json!({}), &[], &|path| {
+            if path == format!("/images/{}/json", quote(&manifest)) {
+                return Err("404".into());
+            }
+            if path.starts_with(&format!("/images/{}/json?", quote(&config))) {
+                return Err("404".into());
+            }
+            assert_eq!(path, format!("/images/{}/json?platform={}", quote(&index),
+                qs(r#"{"os":"linux","architecture":"amd64"}"#)));
+            Ok(json!({"Id": selected, "Descriptor": {"digest": selected}, "Config": {"Labels": {
+                "org.opencontainers.image.revision": revision, "org.opencontainers.image.source": "https://github.com/example/repo"
+            }}}))
+        }, 1);
+
+        let matched = audit(&inventory, &manifest);
+        assert_eq!(matched["summary"]["local_image_drift"], 0);
+        assert_eq!(matched["summary"]["local_images_without_recorded_revision"], 0);
+        assert_eq!(matched["image_provenance"][0]["revision"], revision);
+        let wrong_platform = audit(&inventory, &other_manifest);
+        assert_eq!(wrong_platform["image_provenance"][0]["status"], "unavailable");
+        assert!(wrong_platform["image_provenance"][0]["revision"].is_null());
+
+        inventory.images[0]["RepoTags"] = json!(["dockerlocal-mcp:previous"]);
+        inventory.images.push(json!({"Id": newer_index, "RepoTags": ["dockerlocal-mcp:local"],
+            "Manifests": [{"ID": other_manifest}]}));
+        let drifted = audit(&inventory, &manifest);
+        assert_eq!(drifted["summary"]["local_image_drift"], 1);
+        assert_eq!(drifted["image_provenance"][0]["revision"], revision);
+        inventory.images.remove(0);
+        let missing = audit(&inventory, &manifest);
+        assert_eq!(missing["image_provenance"][0]["status"], "unavailable");
+        assert!(missing["image_provenance"][0]["revision"].is_null());
+        inventory.inspections.get_mut("c1").unwrap()["Image"] = json!(index);
+        assert_eq!(audit(&inventory, &manifest)["image_provenance"][0]["revision"], revision);
+    }
+
+    #[test]
+    fn target_digest_without_platform_evidence_is_not_config_drift() {
+        let row = json!({"ImageID": format!("sha256:{}", "a".repeat(64))});
+        let index = format!("sha256:{}", "b".repeat(64));
+        let image = json!({"Id": index, "RepoDigests": [format!("example@{index}")]});
+        assert_eq!(image_identity_match(&row, &Value::Null, &image), None);
     }
 
     #[test]

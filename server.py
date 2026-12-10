@@ -12,6 +12,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from itertools import chain
 from pathlib import Path
 from typing import Any, Literal
 
@@ -505,11 +506,22 @@ def compose_status(project: str | None = None) -> list[dict[str, Any]]:
     return list(grouped.values())
 
 
+def _running_manifest(row, inspect):
+    return inspect.get("ImageManifestDescriptor") or row.get("ImageManifestDescriptor") or {}
+
+
+def _is_image_index(image):
+    return (image.get("Descriptor") or {}).get("mediaType") in (
+        "application/vnd.oci.image.index.v1+json",
+        "application/vnd.docker.distribution.manifest.list.v2+json",
+    )
+
+
 def _image_identity_match(row, inspect, image):
     """True/False only for comparable identities; None when evidence is incomplete."""
     image_id = str(image.get("Id") or "")
     running_id = str(inspect.get("Image") or row.get("ImageID") or "")
-    manifest = (inspect.get("ImageManifestDescriptor") or row.get("ImageManifestDescriptor") or {}).get("digest")
+    manifest = _running_manifest(row, inspect).get("digest")
     manifests = image.get("Manifests") or []
     if not image_id:
         return None
@@ -525,9 +537,42 @@ def _image_identity_match(row, inspect, image):
     container_id = row.get("Id")
     if container_id and any(container_id in ((m.get("ImageData") or {}).get("Containers") or []) for m in manifests):
         return True
-    if manifests or not running_id:
+    target_id = _is_image_index(image) or any(
+        ref.rsplit("@", 1)[-1] == image_id for ref in image.get("RepoDigests") or [] if "@" in ref
+    )
+    if manifests or not running_id or target_id:
         return None
     return False
+
+
+def _inspect_running_image(image_id, descriptor, images):
+    manifest = descriptor.get("digest")
+    target = manifest or image_id
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", target):
+        return None
+    try:
+        image = _json("GET", f"/images/{_quote(target)}/json") or {}
+    except Exception:
+        image = {}
+    if image.get("Id") == target and not _is_image_index(image):
+        return image
+
+    platform = descriptor.get("platform") or {}
+    if not manifest or not platform.get("os") or not platform.get("architecture"):
+        return None
+    selector = {key: platform[key] for key in ("os", "architecture", "variant") if platform.get(key)}
+    candidates = (
+        candidate.get("Id") or "" for candidate in images
+        if any(entry.get("ID") == manifest for entry in candidate.get("Manifests") or [])
+    )
+    target_id = next((digest for digest in chain(candidates, (image_id,))
+                      if digest != manifest and re.fullmatch(r"sha256:[0-9a-f]{64}", digest)), None)
+    if target_id is None:
+        return None
+    image = _json("GET", f"/images/{_quote(target_id)}/json", query={"platform": json.dumps(selector)}) or {}
+    if image.get("Id") == manifest and (image.get("Descriptor") or {}).get("digest") == manifest and not _is_image_index(image):
+        return image
+    return None
 
 
 def _audit_inventory():
@@ -616,7 +661,7 @@ def _deployment_audit(rows, images, inspections):
     image_drift: list[dict[str, Any]] = []
     image_identity_unknown: list[dict[str, Any]] = []
     compose_config_drift: list[dict[str, Any]] = []
-    custom_running_images: dict[str, dict[str, str]] = {}
+    custom_running_images = {}
     for row in rows:
         labels = row.get("Labels") or {}
         name = ((row.get("Names") or [""])[0] or "").lstrip("/")
@@ -635,10 +680,9 @@ def _deployment_audit(rows, images, inspections):
         # Restrict provenance reporting to images built specifically for this
         # local stack, not published third-party images with immutable digests.
         if configured_image.startswith(("dockerlocal-", "firecrawl-", "influencerresearch-")):
-            custom_running_images[running_image_id] = {
-                "image": configured_image,
-                "image_id": running_image_id,
-            }
+            descriptor = _running_manifest(row, inspect)
+            manifest = descriptor.get("digest") or ""
+            custom_running_images[running_image_id, manifest] = (configured_image, descriptor)
         running_config_hash = str(inspect_labels.get("com.docker.compose.config-hash") or "")
 
         desired_project = (desired_state.get("projects") or {}).get(str(project or ""), {})
@@ -756,17 +800,20 @@ def _deployment_audit(rows, images, inspections):
     # attestation. Keep unlabeled images explicitly UNKNOWN; never guess a SHA
     # from image creation timestamps, tags or a checkout's current HEAD.
     image_provenance: list[dict[str, Any]] = []
-    for image_id, entry in sorted(custom_running_images.items()):
+    for (image_id, manifest), (image, descriptor) in sorted(custom_running_images.items()):
         item: dict[str, Any] = {
-            "image": entry["image"],
+            "image": image,
             "image_id": image_id or None,
             "status": "unknown",
             "source": None,
             "revision": None,
         }
-        if re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+        if any(re.fullmatch(r"sha256:[0-9a-f]{64}", digest) for digest in (image_id, manifest)):
             try:
-                raw_image = _json("GET", f"/images/{_quote(image_id)}/json") or {}
+                raw_image = _inspect_running_image(image_id, descriptor, images)
+                if raw_image is None:
+                    item["status"] = "unavailable"
+                raw_image = raw_image or {}
                 labels = (raw_image.get("Config") or {}).get("Labels") or {}
                 revision = str(labels.get("org.opencontainers.image.revision") or "")
                 source = str(labels.get("org.opencontainers.image.source") or "")
