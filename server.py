@@ -745,24 +745,27 @@ def _deployment_audit(rows, images, inspections):
                 }
             )
 
-        # Suppress only reviewed, intentionally stopped services after an
-        # independently verified active Rust desired-state receipt. A running
-        # legacy service is unexpected and still needs attention.
+        # A running legacy service is unexpected with the verified Rust deployment.
+        rust_firecrawl = project == "firecrawl" and desired_project.get("engine_mode") == "rust"
+        in_desired = service in (desired_project.get("services") or {})
         retained = (
-            project == "firecrawl"
-            and desired_project.get("engine_mode") == "rust"
-            and service in {"redis", "rabbitmq", "nuq-postgres"}
-            and service not in (desired_project.get("services") or {})
-            and state == "exited"
+            rust_firecrawl and service in {"redis", "rabbitmq", "nuq-postgres"}
+            and not in_desired and state == "exited"
         )
+        # These Firecrawl Compose dependencies explicitly require service_completed_successfully.
+        init_job = (
+            project == "firecrawl" and in_desired
+            and (service in {"camofox-research-secrets-init", "public-proxy-metrics-init"}
+                 or (rust_firecrawl and service == "rust-init"))
+        )
+        inspect_state = inspect.get("State") or {}
+        exit_code = inspect_state.get("ExitCode")
         completed_init = (
-            project == "firecrawl" and desired_project.get("engine_mode") == "rust"
-            and service == "rust-init" and state == "exited"
-            and (inspect.get("State") or {}).get("ExitCode") == 0
+            init_job and state == "exited" and type(exit_code) is int and exit_code == 0
+            and inspect_state.get("OOMKilled") is not True
         )
         unexpected_legacy = (
-            project == "firecrawl" and desired_project.get("engine_mode") == "rust"
-            and service in {"redis", "rabbitmq", "nuq-postgres"}
+            rust_firecrawl and service in {"redis", "rabbitmq", "nuq-postgres"}
             and state == "running"
         )
         if retained:

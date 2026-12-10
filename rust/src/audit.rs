@@ -352,16 +352,19 @@ pub fn deployment_audit(
             }));
         }
 
-        // Suppress only reviewed, intentionally stopped services after a verified
-        // active Rust desired-state receipt. A running legacy service still needs attention.
+        // A running legacy service is unexpected with the verified Rust deployment.
         let rust_firecrawl = project == "firecrawl" && get(desired_project, "engine_mode") == "rust";
         let legacy_service = ["redis", "rabbitmq", "nuq-postgres"].iter().any(|n| service == *n);
         let in_desired = desired_services.as_object().is_some_and(|m| m.contains_key(&py_str(service)))
             || desired_services.as_array().is_some_and(|a| a.contains(service));
         let retained = rust_firecrawl && legacy_service && !in_desired && state == "exited";
-        let exit_code = get(or(get(inspect, "State"), &empty), "ExitCode");
-        let completed_init = rust_firecrawl && service == "rust-init" && state == "exited"
-            && (exit_code.as_f64() == Some(0.0) || exit_code == &json!(false));
+        // These Firecrawl Compose dependencies explicitly require service_completed_successfully.
+        let init_job = project == "firecrawl" && in_desired
+            && (matches!(service.as_str(), Some("camofox-research-secrets-init" | "public-proxy-metrics-init"))
+                || (rust_firecrawl && service == "rust-init"));
+        let inspect_state = get(inspect, "State");
+        let completed_init = init_job && state == "exited" && get(inspect_state, "ExitCode").as_i64() == Some(0)
+            && get(inspect_state, "OOMKilled").as_bool() != Some(true);
         let unexpected_legacy = rust_firecrawl && legacy_service && state == "running";
         if retained {
             retained_legacy.push(json!({"name": name, "project": project, "service": service, "state": state}));
@@ -584,7 +587,7 @@ mod tests {
     fn deployment_audit_golden() {
         let desired = json!({"status": "succeeded", "projects": {
             "dockerlocal-public": {"services": {"mcp": {"image": "dockerlocal-mcp:local", "config_hash": "h-desired"}}},
-            "firecrawl": {"engine_mode": "rust", "services": {"api": {}}},
+            "firecrawl": {"engine_mode": "rust", "services": {"api": {}, "rust-init": {}}},
         }, "errors": []});
         let source = json!({"status": "ok", "checked_files": "3", "drift": [{"file": "x"}]});
         let audit = deployment_audit(&inv(), &desired, &source, &["dockerlocal-public".into(), "dockerlocal".into()],
@@ -613,7 +616,7 @@ mod tests {
         let golden: Value = serde_json::from_str(include_str!("audit_golden.json")).unwrap();
         let desired = json!({"status": "succeeded", "projects": {
             "dockerlocal-public": {"services": {"mcp": {"image": "dockerlocal-mcp:local", "config_hash": "h-desired"}}},
-            "firecrawl": {"engine_mode": "rust", "services": {"api": {}}},
+            "firecrawl": {"engine_mode": "rust", "services": {"api": {}, "rust-init": {}}},
         }, "errors": []});
         let source = json!({"status": "ok", "checked_files": "3", "drift": [{"file": "x"}]});
         let deploy = deployment_audit(&inv(), &desired, &source, &["dockerlocal-public".into(), "dockerlocal".into()],
@@ -781,6 +784,42 @@ mod tests {
         assert_eq!((rust["retained_legacy"].as_array().unwrap().len(), rust["stopped_or_unhealthy"].as_array().unwrap().len()), (1, 0));
         let node = audit(json!("node"));
         assert_eq!((node["retained_legacy"].as_array().unwrap().len(), node["stopped_or_unhealthy"].as_array().unwrap().len()), (0, 1));
+    }
+
+    #[test]
+    fn only_successful_desired_firecrawl_init_jobs_are_exempt_from_health_findings() {
+        let mut inventory = inv();
+        inventory.rows.truncate(1);
+        for (service, is_init) in [
+            ("rust-init", true),
+            ("camofox-research-secrets-init", true),
+            ("public-proxy-metrics-init", true),
+            ("unrelated-init", false),
+        ] {
+            for (project, desired, state, exit_code, oom, reported) in [
+                ("firecrawl", true, "exited", json!(0), false, !is_init),
+                ("firecrawl", true, "exited", json!(1), false, true),
+                ("firecrawl", true, "exited", Value::Null, false, true),
+                ("firecrawl", true, "exited", json!(false), false, true),
+                ("firecrawl", true, "exited", json!(0), true, true),
+                ("firecrawl", true, "dead", json!(0), false, true),
+                ("firecrawl", false, "exited", json!(0), false, true),
+                ("other", true, "exited", json!(0), false, true),
+            ] {
+                let row = &mut inventory.rows[0];
+                row["Labels"] = json!({"com.docker.compose.project": project, "com.docker.compose.service": service});
+                row["State"] = json!(state);
+                inventory.inspections.insert("c1".into(), json!({"State": {"ExitCode": exit_code, "OOMKilled": oom}}));
+                let services = if desired { json!({ (service): {} }) } else { json!({}) };
+                let config = json!({"status": "succeeded", "projects": {(project): {
+                    "engine_mode": "rust", "services": services
+                }}});
+                let audit = deployment_audit(&inventory, &config, &json!({}), &[], &|_| Ok(json!({})), 7);
+                assert_eq!(audit["summary"]["stopped_or_unhealthy"], u8::from(reported),
+                    "{project}/{service}, desired={desired}, state={state}, exit={exit_code}, oom={oom}");
+                assert_eq!(audit["projects"][0]["non_running"], 1);
+            }
+        }
     }
 
 }
