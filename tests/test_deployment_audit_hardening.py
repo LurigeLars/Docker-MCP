@@ -340,6 +340,37 @@ if __name__ == "__main__":
     unittest.main()
 
 class RustTransitionAuditTests(unittest.TestCase):
+    def test_only_successful_desired_firecrawl_init_jobs_are_exempt_from_health_findings(self):
+        for service, is_init in (
+            ("rust-init", True),
+            ("camofox-research-secrets-init", True),
+            ("public-proxy-metrics-init", True),
+            ("unrelated-init", False),
+        ):
+            for project, in_desired, state, exit_code, oom, reported in (
+                ("firecrawl", True, "exited", 0, False, not is_init),
+                ("firecrawl", True, "exited", 1, False, True),
+                ("firecrawl", True, "exited", None, False, True),
+                ("firecrawl", True, "exited", False, False, True),
+                ("firecrawl", True, "exited", 0, True, True),
+                ("firecrawl", True, "dead", 0, False, True),
+                ("firecrawl", False, "exited", 0, False, True),
+                ("other", True, "exited", 0, False, True),
+            ):
+                with self.subTest(service=service, project=project, state=state,
+                                  in_desired=in_desired, exit_code=exit_code, oom=oom):
+                    row = {"Id": "a" * 64, "Names": [f"/{project}-{service}-1"], "State": state,
+                           "Labels": {"com.docker.compose.project": project, "com.docker.compose.service": service}}
+                    inspections = {row["Id"]: {"State": {"ExitCode": exit_code, "OOMKilled": oom}}}
+                    desired = {"status": "succeeded", "projects": {project: {
+                        "engine_mode": "rust", "services": {service: {}} if in_desired else {}
+                    }}}
+                    with (unittest.mock.patch.object(server, "_runner_request", return_value=desired),
+                          unittest.mock.patch.object(server, "_json", return_value={"status": "ok"})):
+                        result = server._deployment_audit([row], [], inspections)
+                    self.assertEqual(result["summary"]["stopped_or_unhealthy"], int(reported))
+                    self.assertEqual(result["projects"][0]["non_running"], 1)
+
     def test_only_verified_rust_mode_suppresses_expected_stopped_services(self):
         rows = []
         inspections = {}
