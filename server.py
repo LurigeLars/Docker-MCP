@@ -747,14 +747,17 @@ def _deployment_audit(rows, images, inspections):
 
         # A running legacy service is unexpected with the verified Rust deployment.
         rust_firecrawl = project == "firecrawl" and desired_project.get("engine_mode") == "rust"
-        in_desired = service in (desired_project.get("services") or {})
+        desired_services = desired_project.get("services")
+        in_desired = service in (desired_services or {})
         retained = (
             rust_firecrawl and service in {"redis", "rabbitmq", "nuq-postgres"}
             and not in_desired and state == "exited"
         )
+        # The script-backed registration can verify Rust mode without a Compose service inventory.
+        verified_rust_without_services = rust_firecrawl and desired_services == {}
         # These Firecrawl Compose dependencies explicitly require service_completed_successfully.
         init_job = (
-            project == "firecrawl" and in_desired
+            project == "firecrawl" and (in_desired or verified_rust_without_services)
             and (service in {"camofox-research-secrets-init", "public-proxy-metrics-init"}
                  or (rust_firecrawl and service == "rust-init"))
         )
